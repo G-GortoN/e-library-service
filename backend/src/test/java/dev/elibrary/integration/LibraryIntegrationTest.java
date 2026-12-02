@@ -1,8 +1,12 @@
-package dev.elibrary;
+package dev.elibrary.integration;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import dev.elibrary.repository.Store;
+import dev.elibrary.service.LendingService;
+import dev.elibrary.service.NotificationService;
+import dev.elibrary.support.RateLimits;
 import java.net.*;
 import java.net.http.*;
 import java.time.*;
@@ -113,7 +117,7 @@ class LibraryIntegrationTest {
 
   @BeforeEach
   void clean() {
-    db.jdbc.execute(
+    db.update(
         "truncate"
             + " audit_log,fine_adjustment,fine,account_token,email_delivery,notification,reservation,loan,book,app_user"
             + " restart identity cascade");

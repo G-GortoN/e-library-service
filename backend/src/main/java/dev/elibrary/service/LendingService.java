@@ -1,12 +1,16 @@
-package dev.elibrary;
+package dev.elibrary.service;
 
+import dev.elibrary.config.SecurityConfig;
+import dev.elibrary.config.Settings;
+import dev.elibrary.exception.ApiException;
+import dev.elibrary.repository.Store;
 import java.time.*;
 import java.util.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-class LendingService {
+public class LendingService {
   static final String LOAN_VIEW =
       "select"
           + " l.id,l.book_id,b.title,b.author,b.cover_url,l.borrowed_at,l.due_at,l.returned_at,l.renewal_count,least(l.fine_cap_minor,greatest(0,floor(extract(epoch"
@@ -22,10 +26,10 @@ class LendingService {
       "select f.id,f.loan_id,b.title as"
           + " book_title,f.amount_minor,f.waived_minor,f.status,f.created_at from fine f join loan"
           + " l on l.id=f.loan_id join book b on b.id=l.book_id";
-  static final String ADMIN_LOAN_VIEW = adminView(LOAN_VIEW, " from loan l ", "l");
-  static final String ADMIN_RESERVATION_VIEW =
+  public static final String ADMIN_LOAN_VIEW = adminView(LOAN_VIEW, " from loan l ", "l");
+  public static final String ADMIN_RESERVATION_VIEW =
       adminView(RESERVATION_VIEW, " from reservation r ", "r");
-  static final String ADMIN_FINE_VIEW = adminView(FINE_VIEW, " from fine f ", "l");
+  public static final String ADMIN_FINE_VIEW = adminView(FINE_VIEW, " from fine f ", "l");
 
   private static String adminView(String view, String outerFrom, String readerAlias) {
     int from = view.indexOf(outerFrom);
@@ -80,13 +84,13 @@ class LendingService {
   }
 
   @Transactional
-  Map<String, Object> borrow(long reader, long bookId) {
+  public Map<String, Object> borrow(long reader, long bookId) {
     db.lock();
     requireEnabled(reader);
     requirePublished(bookId);
     expireAndAllocate(bookId);
     if (db.count("select count(*) from loan where reader_id=? and returned_at is null", reader)
-        >= settings.maxLoans)
+        >= settings.getMaxLoans())
       throw ApiException.conflict("LOAN_LIMIT", "Active loan limit reached / 已达到借阅上限");
     if (db.count("select count(*) from loan where book_id=? and returned_at is null", bookId) > 0)
       throw ApiException.conflict("BORROW_CONFLICT", "Book already borrowed / 图书已被借阅");
@@ -102,22 +106,22 @@ class LendingService {
             bookId,
             reader,
             now,
-            now.plus(Duration.ofDays(settings.loanDays)),
-            settings.fineRate,
-            settings.fineCap);
+            now.plus(Duration.ofDays(settings.getLoanDays())),
+            settings.getFineRate(),
+            settings.getFineCap());
     ready.ifPresent(
         r -> db.update("update reservation set status='CLAIMED' where id=?", r.get("id")));
     notices.notify(
         reader,
         "borrowed:" + id,
         "Book borrowed / 借阅成功",
-        "Your loan is due in " + settings.loanDays + " days. / 借期为 " + settings.loanDays + " 天。",
+        "Your loan is due in " + settings.getLoanDays() + " days. / 借期为 " + settings.getLoanDays() + " 天。",
         "BORROWED");
     return loan(id);
   }
 
   @Transactional
-  void returnLoan(long id, long user, boolean admin) {
+  public void returnLoan(long id, long user, boolean admin) {
     db.lock();
     var row = owned(id, user, admin);
     if (row.get("returnedAt") != null) return;
@@ -136,7 +140,7 @@ class LendingService {
   }
 
   @Transactional
-  Map<String, Object> renew(long id, long user) {
+  public Map<String, Object> renew(long id, long user) {
     db.lock();
     var row = owned(id, user, false);
     requireEnabled(user);
@@ -146,7 +150,7 @@ class LendingService {
     if (row.get("returnedAt") != null || !Store.instant(row, "dueAt").isAfter(clock.instant()))
       throw ApiException.conflict(
           "RENEWAL_NOT_ALLOWED", "Returned or overdue loans cannot renew / 已归还或逾期借阅不可续借");
-    if (((Number) row.get("renewalCount")).intValue() >= settings.maxRenewals
+    if (((Number) row.get("renewalCount")).intValue() >= settings.getMaxRenewals()
         || db.count(
                 "select count(*) from reservation where book_id=? and status in ('WAITING','READY')"
                     + " and reader_id<>?",
@@ -157,13 +161,13 @@ class LendingService {
           "RENEWAL_NOT_ALLOWED", "Renewal limit reached or readers are waiting / 已达续借上限或有人预约");
     db.update(
         "update loan set due_at=?,renewal_count=renewal_count+1 where id=?",
-        Store.instant(row, "dueAt").plus(Duration.ofDays(settings.renewalDays)),
+        Store.instant(row, "dueAt").plus(Duration.ofDays(settings.getRenewalDays())),
         id);
     return loan(id);
   }
 
   @Transactional
-  Map<String, Object> reserve(long reader, long book) {
+  public Map<String, Object> reserve(long reader, long book) {
     db.lock();
     requireEnabled(reader);
     requirePublished(book);
@@ -197,7 +201,7 @@ class LendingService {
   }
 
   @Transactional
-  void cancelReservation(long id, long reader) {
+  public void cancelReservation(long id, long reader) {
     db.lock();
     var row =
         db.optional("select * from reservation where id=? and reader_id=?", id, reader)
@@ -215,7 +219,7 @@ class LendingService {
     return db.one(LOAN_VIEW + " where l.id=?", clock.instant(), id);
   }
 
-  List<Map<String, Object>> loans(long reader, boolean history) {
+  public List<Map<String, Object>> loans(long reader, boolean history) {
     return db.rows(
         LOAN_VIEW
             + " where l.reader_id=? and l.returned_at is "
@@ -225,7 +229,7 @@ class LendingService {
         reader);
   }
 
-  List<Map<String, Object>> reservations(long reader) {
+  public List<Map<String, Object>> reservations(long reader) {
     return db.rows(
         RESERVATION_VIEW + " where r.reader_id=? order by r.created_at desc,r.id desc", reader);
   }
@@ -243,7 +247,7 @@ class LendingService {
   }
 
   @Transactional
-  void tick() {
+  public void tick() {
     db.lock();
     for (var b :
         db.rows(
@@ -272,7 +276,7 @@ class LendingService {
   }
 
   @Transactional
-  List<Map<String, Object>> fines(long reader) {
+  public List<Map<String, Object>> fines(long reader) {
     db.lock();
     for (var l : db.rows("select id from loan where reader_id=? and returned_at is null", reader))
       syncFine(Store.id(l));
@@ -280,7 +284,7 @@ class LendingService {
   }
 
   @Transactional
-  Map<String, Object> adjust(long fine, long amount, String reason, boolean settle) {
+  public Map<String, Object> adjust(long fine, long amount, String reason, boolean settle) {
     db.lock();
     var row =
         db.one(

@@ -1,4 +1,4 @@
-package dev.elibrary;
+package dev.elibrary.exception;
 
 import jakarta.validation.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;

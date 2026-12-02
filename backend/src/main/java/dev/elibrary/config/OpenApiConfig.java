@@ -1,4 +1,4 @@
-package dev.elibrary;
+package dev.elibrary.config;
 
 import io.swagger.v3.oas.models.*;
 import io.swagger.v3.oas.models.info.Info;
@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 @Configuration
-class OpenApiConfig {
+public class OpenApiConfig {
   private static Schema<?> text() {
     return new StringSchema();
   }

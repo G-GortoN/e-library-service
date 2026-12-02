@@ -1,5 +1,7 @@
-package dev.elibrary;
+package dev.elibrary.config;
 
+import dev.elibrary.exception.ApiException;
+import dev.elibrary.repository.Store;
 import jakarta.servlet.*;
 import jakarta.servlet.http.*;
 import java.io.IOException;
@@ -19,8 +21,8 @@ import org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 @Configuration
-class SecurityConfig {
-  record SessionUser(long id, String email, String role, long version) implements Serializable {}
+public class SecurityConfig {
+  public record SessionUser(long id, String email, String role, long version) implements Serializable {}
 
   @Bean
   PasswordEncoder passwordEncoder() {
@@ -92,7 +94,7 @@ class SecurityConfig {
     return http.build();
   }
 
-  static SessionUser user() {
+  public static SessionUser user() {
     var auth = SecurityContextHolder.getContext().getAuthentication();
     if (auth == null || !(auth.getPrincipal() instanceof SessionUser user))
       throw new ApiException(
@@ -100,7 +102,7 @@ class SecurityConfig {
     return user;
   }
 
-  static SessionUser optionalUser() {
+  public static SessionUser optionalUser() {
     var auth = SecurityContextHolder.getContext().getAuthentication();
     return auth != null && auth.getPrincipal() instanceof SessionUser user ? user : null;
   }

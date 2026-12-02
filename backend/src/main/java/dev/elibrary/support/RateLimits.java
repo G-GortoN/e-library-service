@@ -1,22 +1,23 @@
-package dev.elibrary;
+package dev.elibrary.support;
 
+import dev.elibrary.exception.ApiException;
 import java.time.Clock;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
 @Component
-class RateLimits {
+public class RateLimits {
   record Window(long start, int count) {}
 
   private final ConcurrentHashMap<String, Window> windows = new ConcurrentHashMap<>();
   private final Clock clock;
 
-  RateLimits(Clock clock) {
+  public RateLimits(Clock clock) {
     this.clock = clock;
   }
 
-  void check(String key, int limit) {
+  public void check(String key, int limit) {
     long now = clock.millis();
     if (windows.size() > 10000)
       windows.entrySet().removeIf(e -> now - e.getValue().start() > 3600000);

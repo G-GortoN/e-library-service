@@ -1,41 +1,45 @@
-package dev.elibrary;
+package dev.elibrary.entity;
 
 import jakarta.persistence.*;
 import java.time.Instant;
 
 @Entity
 @Table(name = "book")
-class Book {
+public class Book {
   @Id
   @GeneratedValue(strategy = GenerationType.IDENTITY)
-  Long id;
+  private Long id;
 
   @Column(nullable = false, length = 200)
-  String title;
+  private String title;
 
   @Column(nullable = false, length = 150)
-  String author;
+  private String author;
 
   @Column(length = 32)
-  String isbn;
+  private String isbn;
 
   @Column(nullable = false, length = 6000)
-  String description;
+  private String description;
 
   @Column(nullable = false, length = 80)
-  String category;
+  private String category;
 
   @Column(name = "cover_url", length = 300)
-  String coverUrl;
+  private String coverUrl;
 
   @Column(nullable = false, length = 20)
-  String status;
+  private String status;
 
   @Column(name = "published_at")
-  Instant publishedAt;
+  private Instant publishedAt;
 
   @Column(name = "created_at", nullable = false)
-  Instant createdAt;
+  private Instant createdAt;
 
   protected Book() {}
+
+  public String getStatus() {
+    return status;
+  }
 }

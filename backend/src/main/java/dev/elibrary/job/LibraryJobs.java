@@ -1,12 +1,14 @@
-package dev.elibrary;
+package dev.elibrary.job;
 
+import dev.elibrary.service.LendingService;
+import dev.elibrary.service.NotificationService;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
 @ConditionalOnProperty(name = "app.scheduling-enabled", havingValue = "true", matchIfMissing = true)
-class LibraryJobs {
+public class LibraryJobs {
   private final LendingService lending;
   private final NotificationService notifications;
 

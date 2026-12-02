@@ -1,5 +1,10 @@
-package dev.elibrary;
+package dev.elibrary.service;
 
+import dev.elibrary.config.SecurityConfig;
+import dev.elibrary.config.Settings;
+import dev.elibrary.exception.ApiException;
+import dev.elibrary.repository.BookRepository;
+import dev.elibrary.repository.Store;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -14,7 +19,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 @Service
-class CatalogService {
+public class CatalogService {
   private final Store db;
   private final Clock clock;
   private final IdentityService identity;
@@ -48,7 +53,7 @@ class CatalogService {
         + " book b";
   }
 
-  Map<String, Object> list(
+  public Map<String, Object> list(
       String q, String category, boolean availableOnly, int page, int size, boolean admin) {
     page = Store.page(page);
     size = Store.size(size);
@@ -89,14 +94,14 @@ class CatalogService {
         size);
   }
 
-  Map<String, Object> detail(long id, boolean admin) {
+  public Map<String, Object> detail(long id, boolean admin) {
     // JPA validates and loads the catalog aggregate; the query projection includes live
     // loan/reservation availability.
     var book = books.findById(id).orElseThrow(ApiException::missing);
     var user = SecurityConfig.optionalUser();
     long reader = user == null ? 0 : user.id();
     if (!admin
-        && !"PUBLISHED".equals(book.status)
+        && !"PUBLISHED".equals(book.getStatus())
         && db.count("select count(*) from loan where book_id=? and reader_id=?", id, reader) == 0)
       throw ApiException.missing();
     return raw(id);
@@ -107,7 +112,7 @@ class CatalogService {
     return db.one(view(user == null ? 0 : user.id()) + " where b.id=?", id);
   }
 
-  List<String> categories() {
+  public List<String> categories() {
     return db
         .rows("select distinct category from book where status='PUBLISHED' order by category")
         .stream()
@@ -115,7 +120,7 @@ class CatalogService {
         .toList();
   }
 
-  List<Map<String, Object>> recommendations() {
+  public List<Map<String, Object>> recommendations() {
     long user = SecurityConfig.optionalUser() == null ? 0 : SecurityConfig.optionalUser().id();
     return db.rows(
         view(user)
@@ -129,7 +134,7 @@ class CatalogService {
   }
 
   @Transactional
-  Map<String, Object> save(
+  public Map<String, Object> save(
       Long id, String title, String author, String isbn, String description, String category) {
     db.lock();
     validate(title, author, isbn, description, category);
@@ -160,7 +165,7 @@ class CatalogService {
   }
 
   @Transactional
-  Map<String, Object> status(long id, String status) {
+  public Map<String, Object> status(long id, String status) {
     db.lock();
     if (status == null || !Set.of("DRAFT", "PUBLISHED", "UNPUBLISHED", "ARCHIVED").contains(status))
       throw ApiException.bad("Invalid publication status / 上下架状态无效");
@@ -194,7 +199,7 @@ class CatalogService {
   }
 
   @Transactional
-  Map<String, Object> cover(long id, MultipartFile file) {
+  public Map<String, Object> cover(long id, MultipartFile file) {
     db.lock();
     db.one("select id from book where id=?", id);
     if (file.isEmpty() || file.getSize() > 5 * 1024 * 1024)
@@ -221,7 +226,7 @@ class CatalogService {
     }
     String name = UUID.randomUUID() + ".png";
     try {
-      Path directory = Path.of(settings.mediaDirectory).toAbsolutePath().normalize();
+      Path directory = Path.of(settings.getMediaDirectory()).toAbsolutePath().normalize();
       Files.createDirectories(directory);
       if (!ImageIO.write(image, "png", directory.resolve(name).toFile()))
         throw new IOException("No image encoder");
@@ -237,7 +242,7 @@ class CatalogService {
   }
 
   @Transactional
-  Map<String, Object> importBooks(MultipartFile file, boolean dryRun) {
+  public Map<String, Object> importBooks(MultipartFile file, boolean dryRun) {
     db.lock();
     if (file.isEmpty() || file.getSize() > 1024 * 1024)
       throw ApiException.bad("CSV must be 1 MB or smaller / CSV 最大 1 MB");

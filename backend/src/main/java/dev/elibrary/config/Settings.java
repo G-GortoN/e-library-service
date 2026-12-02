@@ -1,45 +1,93 @@
-package dev.elibrary;
+package dev.elibrary.config;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 @Component
-class Settings {
+public class Settings {
   @Value("${app.loan-days}")
-  int loanDays;
+  private int loanDays;
 
   @Value("${app.max-active-loans}")
-  int maxLoans;
+  private int maxLoans;
 
   @Value("${app.renewal-days}")
-  int renewalDays;
+  private int renewalDays;
 
   @Value("${app.max-renewals}")
-  int maxRenewals;
+  private int maxRenewals;
 
   @Value("${app.reservation-hours}")
-  int reservationHours;
+  private int reservationHours;
 
   @Value("${app.fine-rate-minor}")
-  long fineRate;
+  private long fineRate;
 
   @Value("${app.fine-cap-minor}")
-  long fineCap;
+  private long fineCap;
 
   @Value("${app.public-base-url}")
-  String publicBaseUrl;
+  private String publicBaseUrl;
 
   @Value("${app.public-backup-base-url:}")
-  String publicBackupBaseUrl;
+  private String publicBackupBaseUrl;
 
   @Value("${app.media-directory}")
-  String mediaDirectory;
+  private String mediaDirectory;
 
   @Value("${app.mail-enabled}")
-  boolean mailEnabled;
+  private boolean mailEnabled;
 
   @Value("${app.mail-from}")
-  String mailFrom;
+  private String mailFrom;
+
+  public int getLoanDays() {
+    return loanDays;
+  }
+
+  public int getMaxLoans() {
+    return maxLoans;
+  }
+
+  public int getRenewalDays() {
+    return renewalDays;
+  }
+
+  public int getMaxRenewals() {
+    return maxRenewals;
+  }
+
+  public int getReservationHours() {
+    return reservationHours;
+  }
+
+  public long getFineRate() {
+    return fineRate;
+  }
+
+  public long getFineCap() {
+    return fineCap;
+  }
+
+  public String getPublicBaseUrl() {
+    return publicBaseUrl;
+  }
+
+  public String getPublicBackupBaseUrl() {
+    return publicBackupBaseUrl;
+  }
+
+  public String getMediaDirectory() {
+    return mediaDirectory;
+  }
+
+  public boolean isMailEnabled() {
+    return mailEnabled;
+  }
+
+  public String getMailFrom() {
+    return mailFrom;
+  }
 
   @jakarta.annotation.PostConstruct
   void validate() {

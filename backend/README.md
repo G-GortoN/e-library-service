@@ -4,6 +4,28 @@ English | [简体中文](README.zh-CN.md)
 
 Java 21, Spring Boot 4, Spring MVC/Security, JPA, PostgreSQL, Flyway and OpenAPI. The backend source includes the catalog, account lifecycle, lending, reservations, notifications, administration and demonstration billing. Runtime verification is tracked in the project release notes and CI; source presence alone does not establish a successful deployment.
 
+## Code organization
+
+Production code is organized by technical layer under `src/main/java/dev/elibrary`:
+
+```text
+dev/elibrary/
+├── LibraryApplication.java         # Boot entry point and UTC Clock
+├── controller/                     # LibraryController, ApiDocsController
+├── service/                        # Catalog, Identity, Lending, ReservationQueue, Notification
+├── repository/                     # BookRepository and JDBC Store
+├── entity/                         # Book JPA entity
+├── config/                         # SecurityConfig, OpenApiConfig, Settings
+├── exception/                      # ApiException and ApiErrors
+├── job/                            # LibraryJobs scheduling triggers
+├── bootstrap/                      # SeedData initialization
+└── support/                        # RateLimits
+```
+
+The application entry remains at the root so Spring Boot discovers the subpackages. Controllers own HTTP mapping and validation, services own business rules and transaction boundaries, repositories own persistence access, and entities map database records. Settings and Book state expose read-only getters instead of public fields. Request records remain nested in `LibraryController` to preserve the existing API schemas; most responses are still explicit JDBC projections rather than JPA entities.
+
+Tests are separated into `src/test/java/dev/elibrary/integration` for HTTP/PostgreSQL workflows and `support` for rate limiting. This remains one Maven application with layered packages, not independently deployed services or automatically enforced domain modules. Some administrative query SQL is still in the controller and can be extracted in a later responsibility-focused refactor.
+
 ## Run locally
 
 Install Java 21 and start a dedicated PostgreSQL 17 database. From this directory:

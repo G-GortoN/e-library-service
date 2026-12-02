@@ -1,10 +1,10 @@
-package dev.elibrary;
+package dev.elibrary.controller;
 
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
-class ApiDocsController {
+public class ApiDocsController {
   @GetMapping(value = "/api/docs", produces = MediaType.TEXT_HTML_VALUE)
   String docs() {
     return """

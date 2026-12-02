@@ -1,5 +1,7 @@
-package dev.elibrary;
+package dev.elibrary.bootstrap;
 
+import dev.elibrary.repository.Store;
+import dev.elibrary.service.IdentityService;
 import java.time.Clock;
 import java.util.Arrays;
 import org.springframework.beans.factory.annotation.Value;
@@ -11,7 +13,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 @Component
-class SeedData implements ApplicationRunner {
+public class SeedData implements ApplicationRunner {
   private final Store db;
   private final PasswordEncoder passwords;
   private final Environment environment;

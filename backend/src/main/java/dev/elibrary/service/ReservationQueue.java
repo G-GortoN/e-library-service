@@ -1,11 +1,13 @@
-package dev.elibrary;
+package dev.elibrary.service;
 
+import dev.elibrary.config.Settings;
+import dev.elibrary.repository.Store;
 import java.time.*;
 import org.springframework.stereotype.Component;
 
 /** Invoked only inside a transaction holding Store.lock(). */
 @Component
-class ReservationQueue {
+public class ReservationQueue {
   private final Store db;
   private final Clock clock;
   private final Settings settings;
@@ -49,16 +51,16 @@ class ReservationQueue {
           db.update(
               "update reservation set status='READY',ready_at=?,expires_at=? where id=?",
               now,
-              now.plus(Duration.ofHours(settings.reservationHours)),
+              now.plus(Duration.ofHours(settings.getReservationHours())),
               r.get("id"));
           notices.notify(
               ((Number) r.get("readerId")).longValue(),
               "reservation-ready:" + r.get("id"),
               "Your book is ready / 预约图书可领取",
               "Borrow within "
-                  + settings.reservationHours
+                  + settings.getReservationHours()
                   + " hours. / 请在 "
-                  + settings.reservationHours
+                  + settings.getReservationHours()
                   + " 小时内借阅。",
               "RESERVATION_READY");
         });

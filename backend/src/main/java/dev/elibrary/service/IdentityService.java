@@ -1,5 +1,9 @@
-package dev.elibrary;
+package dev.elibrary.service;
 
+import dev.elibrary.config.SecurityConfig;
+import dev.elibrary.config.Settings;
+import dev.elibrary.exception.ApiException;
+import dev.elibrary.repository.Store;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.time.*;
@@ -10,8 +14,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-class IdentityService {
-  static final String USER_COLUMNS = "id,email,display_name,role,enabled,email_verified";
+public class IdentityService {
+  public static final String USER_COLUMNS = "id,email,display_name,role,enabled,email_verified";
   private final Store db;
   private final PasswordEncoder passwords;
   private final Clock clock;
@@ -34,11 +38,11 @@ class IdentityService {
     this.queue = queue;
   }
 
-  Map<String, Object> me(long id) {
+  public Map<String, Object> me(long id) {
     return db.one("select " + USER_COLUMNS + " from app_user where id=?", id);
   }
 
-  Map<String, Object> credentials(String email, String password) {
+  public Map<String, Object> credentials(String email, String password) {
     var row = db.optional("select * from app_user where email=?", normalizeEmail(email));
     String hash =
         row.map(r -> r.get("passwordHash").toString())
@@ -54,7 +58,7 @@ class IdentityService {
   }
 
   @Transactional
-  void register(String email, String name, String password) {
+  public void register(String email, String name, String password) {
     db.lock();
     ensureMail();
     email = normalizeEmail(email);
@@ -90,7 +94,7 @@ class IdentityService {
   }
 
   @Transactional
-  void resetRequest(String email) {
+  public void resetRequest(String email) {
     db.lock();
     ensureMail();
     db.optional("select id from app_user where email=? and enabled=true", normalizeEmail(email))
@@ -114,9 +118,9 @@ class IdentityService {
         purpose,
         now.plus(purpose.equals("VERIFY") ? Duration.ofHours(24) : Duration.ofMinutes(30)));
     String path = purpose.equals("VERIFY") ? "/verify-email" : "/reset-password";
-    String base = settings.publicBaseUrl.replaceAll("/+$", "");
+    String base = settings.getPublicBaseUrl().replaceAll("/+$", "");
     String link = base + path + "?token=" + token;
-    String backup = settings.publicBackupBaseUrl.replaceAll("/+$", "");
+    String backup = settings.getPublicBackupBaseUrl().replaceAll("/+$", "");
     String backupLink =
         !backup.isBlank()
                 && !java.net
@@ -144,14 +148,14 @@ class IdentityService {
   }
 
   @Transactional
-  void verify(String token) {
+  public void verify(String token) {
     db.lock();
     var row = consumeToken(token, "VERIFY");
     db.update("update app_user set email_verified=true where id=?", row.get("userId"));
   }
 
   @Transactional
-  void reset(String token, String password) {
+  public void reset(String token, String password) {
     db.lock();
     validatePassword(password);
     var row = consumeToken(token, "RESET");
@@ -178,7 +182,7 @@ class IdentityService {
   }
 
   @Transactional
-  Map<String, Object> profile(long id, String name) {
+  public Map<String, Object> profile(long id, String name) {
     db.lock();
     validateName(name);
     db.update("update app_user set display_name=? where id=?", name.strip(), id);
@@ -186,7 +190,7 @@ class IdentityService {
   }
 
   @Transactional
-  void changePassword(long id, String current, String replacement) {
+  public void changePassword(long id, String current, String replacement) {
     db.lock();
     validatePassword(replacement);
     var row = db.one("select password_hash from app_user where id=?", id);
@@ -199,7 +203,7 @@ class IdentityService {
   }
 
   @Transactional
-  Map<String, Object> createUser(String email, String name, String password, String role) {
+  public Map<String, Object> createUser(String email, String name, String password, String role) {
     db.lock();
     email = normalizeEmail(email);
     validateName(name);
@@ -220,7 +224,7 @@ class IdentityService {
   }
 
   @Transactional
-  Map<String, Object> updateUser(long id, Boolean enabled, String role, String name) {
+  public Map<String, Object> updateUser(long id, Boolean enabled, String role, String name) {
     db.lock();
     var old = me(id);
     if (role != null) validateRole(role);
@@ -277,20 +281,20 @@ class IdentityService {
   }
 
   private void ensureMail() {
-    if (!settings.mailEnabled)
+    if (!settings.isMailEnabled())
       throw new ApiException(
           HttpStatus.SERVICE_UNAVAILABLE,
           "MAIL_NOT_CONFIGURED",
           "Email delivery is not configured / 尚未配置邮件投递");
   }
 
-  static String normalizeEmail(String email) {
+  public static String normalizeEmail(String email) {
     if (email == null || email.length() > 254 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+"))
       throw ApiException.bad("Invalid email / 邮箱格式无效");
     return email.strip().toLowerCase(Locale.ROOT);
   }
 
-  static void validatePassword(String password) {
+  public static void validatePassword(String password) {
     if (password == null
         || password.length() < 10
         || password.length() > 72

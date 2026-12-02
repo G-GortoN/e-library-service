@@ -1,5 +1,13 @@
-package dev.elibrary;
+package dev.elibrary.controller;
 
+import dev.elibrary.config.SecurityConfig;
+import dev.elibrary.config.Settings;
+import dev.elibrary.exception.ApiException;
+import dev.elibrary.repository.Store;
+import dev.elibrary.service.CatalogService;
+import dev.elibrary.service.IdentityService;
+import dev.elibrary.service.LendingService;
+import dev.elibrary.support.RateLimits;
 import jakarta.servlet.http.*;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -330,7 +338,7 @@ public class LibraryController {
   @GetMapping("/media/{name}")
   ResponseEntity<FileSystemResource> media(@PathVariable String name) throws IOException {
     if (!name.matches("[a-f0-9-]{36}\\.png")) throw ApiException.missing();
-    Path root = Path.of(settings.mediaDirectory).toAbsolutePath().normalize();
+    Path root = Path.of(settings.getMediaDirectory()).toAbsolutePath().normalize();
     Path file = root.resolve(name).normalize();
     if (!file.startsWith(root) || !Files.isRegularFile(file) || Files.isSymbolicLink(file))
       throw ApiException.missing();

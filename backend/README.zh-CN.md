@@ -4,6 +4,28 @@
 
 使用 Java 21、Spring Boot 4、Spring MVC/Security、JPA、PostgreSQL、Flyway 和 OpenAPI。后端源码包含书目、账号生命周期、借阅、预约、通知、后台管理和演示记账。运行验证状态见项目发布记录与 CI；存在源码不代表已经成功部署。
 
+## 代码组织
+
+生产代码按技术层组织在 `src/main/java/dev/elibrary`：
+
+```text
+dev/elibrary/
+├── LibraryApplication.java         # Boot 启动入口与 UTC Clock
+├── controller/                     # LibraryController、ApiDocsController
+├── service/                        # 书目、身份、借阅、预约队列、通知
+├── repository/                     # BookRepository 与 JDBC Store
+├── entity/                         # Book JPA 实体
+├── config/                         # SecurityConfig、OpenApiConfig、Settings
+├── exception/                      # ApiException 与 ApiErrors
+├── job/                            # LibraryJobs 定时触发器
+├── bootstrap/                      # SeedData 初始化
+└── support/                        # RateLimits
+```
+
+启动类保留在根包，便于 Spring Boot 扫描子包。Controller 负责 HTTP 映射和输入校验，Service 承载业务规则与事务边界，Repository 负责持久化访问，Entity 映射数据库记录。Settings 和 Book 状态使用只读 getter，不暴露可直接修改的公共字段。请求 record 仍嵌套在 `LibraryController` 中以保持现有 API schema，大部分响应仍是显式 JDBC 投影，而非直接返回 JPA 实体。
+
+测试分为 `src/test/java/dev/elibrary/integration` 的 HTTP/PostgreSQL 集成流程，以及 `support` 的限流单元测试。当前仍是一个 Maven 应用和分层包结构，不是独立部署的服务或自动强制隔离的业务模块。部分管理查询 SQL 仍位于 Controller，可在后续按职责进一步抽离。
+
 ## 本地运行
 
 安装 Java 21，启动专用 PostgreSQL 17 数据库，在本目录执行：

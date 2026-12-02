@@ -1,5 +1,7 @@
-package dev.elibrary;
+package dev.elibrary.service;
 
+import dev.elibrary.config.Settings;
+import dev.elibrary.repository.Store;
 import java.time.*;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
@@ -7,7 +9,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-class NotificationService {
+public class NotificationService {
   private final Store db;
   private final Clock clock;
   private final Settings settings;
@@ -31,7 +33,7 @@ class NotificationService {
             body,
             type,
             clock.instant());
-    if (inserted > 0 && settings.mailEnabled) {
+    if (inserted > 0 && settings.isMailEnabled()) {
       var recipient =
           db.one("select email from app_user where id=?", readerId).get("email").toString();
       email(recipient, title, body, "notice:" + key);
@@ -53,7 +55,7 @@ class NotificationService {
 
   @Transactional
   public void deliverPending() {
-    if (!settings.mailEnabled) return;
+    if (!settings.isMailEnabled()) return;
     for (var row :
         db.rows(
             "select * from email_delivery where status='PENDING' and next_attempt_at<=? order by id"
@@ -61,7 +63,7 @@ class NotificationService {
             clock.instant())) {
       try {
         SimpleMailMessage message = new SimpleMailMessage();
-        message.setFrom(settings.mailFrom);
+        message.setFrom(settings.getMailFrom());
         message.setTo(row.get("recipient").toString());
         message.setSubject(row.get("subject").toString());
         message.setText(row.get("body").toString());
