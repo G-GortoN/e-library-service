@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.elibrary.mapper.LendingMapper">
+  <!-- 原始借阅状态仅供领域服务使用，不直接作为 HTTP 响应。 -->
+  <resultMap id="loanState" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="bookId" column="book_id" javaType="java.lang.Long"/>
+    <result property="readerId" column="reader_id" javaType="java.lang.Long"/>
+    <result property="borrowedAt" column="borrowed_at" javaType="java.time.Instant"/>
+    <result property="dueAt" column="due_at" javaType="java.time.Instant"/>
+    <result property="returnedAt" column="returned_at" javaType="java.time.Instant"/>
+    <result property="renewalCount" column="renewal_count" javaType="java.lang.Integer"/>
+    <result property="fineRateMinor" column="fine_rate_minor" javaType="java.lang.Long"/>
+    <result property="fineCapMinor" column="fine_cap_minor" javaType="java.lang.Long"/>
+  </resultMap>
+
+  <!-- 展示投影显式列出响应字段，避免将内部费率快照和读者身份意外暴露。 -->
+  <resultMap id="loanView" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="bookId" column="book_id" javaType="java.lang.Long"/>
+    <result property="title" column="title" javaType="java.lang.String"/>
+    <result property="author" column="author" javaType="java.lang.String"/>
+    <result property="coverUrl" column="cover_url" javaType="java.lang.String"/>
+    <result property="borrowedAt" column="borrowed_at" javaType="java.time.Instant"/>
+    <result property="dueAt" column="due_at" javaType="java.time.Instant"/>
+    <result property="returnedAt" column="returned_at" javaType="java.time.Instant"/>
+    <result property="renewalCount" column="renewal_count" javaType="java.lang.Integer"/>
+    <result property="fineAmountMinor" column="fine_amount_minor" javaType="java.lang.Long"/>
+  </resultMap>
+
+  <resultMap id="fineView" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="loanId" column="loan_id" javaType="java.lang.Long"/>
+    <result property="bookTitle" column="book_title" javaType="java.lang.String"/>
+    <result property="amountMinor" column="amount_minor" javaType="java.lang.Long"/>
+    <result property="waivedMinor" column="waived_minor" javaType="java.lang.Long"/>
+    <result property="status" column="status" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+  </resultMap>
+
+  <resultMap id="fineState" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="loanId" column="loan_id" javaType="java.lang.Long"/>
+    <result property="amountMinor" column="amount_minor" javaType="java.lang.Long"/>
+    <result property="waivedMinor" column="waived_minor" javaType="java.lang.Long"/>
+    <result property="status" column="status" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+    <result property="returnedAt" column="returned_at" javaType="java.time.Instant"/>
+  </resultMap>
+
+  <sql id="loanStateColumns">
+    id, book_id, reader_id, borrowed_at, due_at, returned_at,
+    renewal_count, fine_rate_minor, fine_cap_minor
+  </sql>
+
+  <!-- 只计算完整逾期天数，使用借阅时的费率快照，并受单次罚金上限限制。 -->
+  <sql id="loanViewSelect">
+    SELECT l.id, l.book_id, b.title, b.author, b.cover_url,
+           l.borrowed_at, l.due_at, l.returned_at, l.renewal_count,
+           LEAST(l.fine_cap_minor,
+             GREATEST(0, FLOOR(EXTRACT(EPOCH FROM
+               (COALESCE(l.returned_at, #{now,jdbcType=TIMESTAMP}::timestamptz) - l.due_at))
+               / 86400)::bigint) * l.fine_rate_minor) AS fine_amount_minor
+    FROM loan l JOIN book b ON b.id = l.book_id
+  </sql>
+
+  <sql id="fineViewSelect">
+    SELECT f.id, f.loan_id, b.title AS book_title, f.amount_minor,
+           f.waived_minor, f.status, f.created_at
+    FROM fine f JOIN loan l ON l.id = f.loan_id JOIN book b ON b.id = l.book_id
+  </sql>
+
+  <select id="countAvailableReader" resultType="long">
+    SELECT COUNT(*) FROM app_user WHERE id = #{readerId} AND enabled AND email_verified
+  </select>
+
+  <select id="countPublishedBook" resultType="long">
+    SELECT COUNT(*) FROM book WHERE id = #{bookId} AND status = 'PUBLISHED'
+  </select>
+
+  <select id="findOwnedLoan" resultMap="loanState">
+    SELECT <include refid="loanStateColumns"/> FROM loan WHERE id = #{loanId}
+    <if test="!admin">AND reader_id = #{readerId}</if>
+  </select>
+
+  <select id="countActiveByReader" resultType="long">
+    SELECT COUNT(*) FROM loan WHERE reader_id = #{readerId} AND returned_at IS NULL
+  </select>
+
+  <select id="countActiveByBook" resultType="long">
+    SELECT COUNT(*) FROM loan WHERE book_id = #{bookId} AND returned_at IS NULL
+  </select>
+
+  <select id="countActiveByBookAndReader" resultType="long">
+    SELECT COUNT(*) FROM loan
+    WHERE book_id = #{bookId} AND reader_id = #{readerId} AND returned_at IS NULL
+  </select>
+
+  <!-- RETURNING 同时修改数据和返回编号；affectData 使 MyBatis 正确管理事务提交状态。 -->
+  <select id="insertLoan" resultType="long" affectData="true" flushCache="true">
+    INSERT INTO loan(book_id, reader_id, borrowed_at, due_at, fine_rate_minor, fine_cap_minor)
+    VALUES(#{bookId}, #{readerId}, #{borrowedAt,jdbcType=TIMESTAMP},
+           #{dueAt,jdbcType=TIMESTAMP}, #{fineRateMinor}, #{fineCapMinor})
+    RETURNING id
+  </select>
+
+  <update id="markReturned">
+    UPDATE loan SET returned_at = #{returnedAt,jdbcType=TIMESTAMP}
+    WHERE id = #{loanId} AND returned_at IS NULL
+  </update>
+
+  <update id="renewLoan">
+    UPDATE loan SET due_at = #{dueAt,jdbcType=TIMESTAMP}, renewal_count = renewal_count + 1
+    WHERE id = #{loanId}
+  </update>
+
+  <select id="findViewById" resultMap="loanView">
+    <include refid="loanViewSelect"/> WHERE l.id = #{loanId}
+  </select>
+
+  <select id="findViewsByReader" resultMap="loanView">
+    <include refid="loanViewSelect"/> WHERE l.reader_id = #{readerId}
+    <choose>
+      <when test="history">AND l.returned_at IS NOT NULL</when>
+      <otherwise>AND l.returned_at IS NULL</otherwise>
+    </choose>
+    ORDER BY l.borrowed_at DESC, l.id DESC
+  </select>
+
+  <select id="findActiveLoans" resultMap="loanState">
+    SELECT <include refid="loanStateColumns"/> FROM loan WHERE returned_at IS NULL
+  </select>
+
+  <select id="findActiveLoanIdsByReader" resultType="long">
+    SELECT id FROM loan WHERE reader_id = #{readerId} AND returned_at IS NULL
+  </select>
+
+  <insert id="upsertFine">
+    INSERT INTO fine(loan_id, amount_minor, created_at)
+    VALUES(#{loanId}, #{amountMinor}, #{createdAt,jdbcType=TIMESTAMP})
+    ON CONFLICT(loan_id) DO UPDATE SET amount_minor = excluded.amount_minor
+    WHERE fine.status = 'OPEN'
+  </insert>
+
+  <select id="findFineViewsByReader" resultMap="fineView">
+    <include refid="fineViewSelect"/> WHERE l.reader_id = #{readerId} ORDER BY f.created_at DESC
+  </select>
+
+  <select id="findFineForAdjustment" resultMap="fineState">
+    SELECT f.id, f.loan_id, f.amount_minor, f.waived_minor, f.status, f.created_at, l.returned_at
+    FROM fine f JOIN loan l ON l.id = f.loan_id WHERE f.id = #{fineId}
+  </select>
+
+  <update id="markFineSettled">
+    UPDATE fine SET status = 'SETTLED' WHERE id = #{fineId}
+  </update>
+
+  <insert id="insertFineAdjustment">
+    INSERT INTO fine_adjustment(fine_id, actor_id, amount_minor, reason, created_at)
+    VALUES(#{fineId}, #{actorId}, #{amountMinor}, #{reason}, #{createdAt,jdbcType=TIMESTAMP})
+  </insert>
+
+  <update id="waiveFine">
+    UPDATE fine SET waived_minor = waived_minor + #{amountMinor}, status = #{status}
+    WHERE id = #{fineId}
+  </update>
+
+  <select id="findFineViewById" resultMap="fineView">
+    <include refid="fineViewSelect"/> WHERE f.id = #{fineId}
+  </select>
+</mapper>

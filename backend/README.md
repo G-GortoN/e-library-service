@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Java 21, Spring Boot 4, Spring MVC/Security, JPA, PostgreSQL, Flyway and OpenAPI. The backend source includes the catalog, account lifecycle, lending, reservations, notifications, administration and demonstration billing. Runtime verification is tracked in the project release notes and CI; source presence alone does not establish a successful deployment.
+Java 21, Spring Boot 4, Spring MVC/Security, MyBatis, PostgreSQL, Flyway and OpenAPI. The backend source includes the catalog, account lifecycle, lending, reservations, notifications, administration and demonstration billing. Runtime verification is tracked in the project release notes and CI; source presence alone does not establish a successful deployment.
 
 ## Code organization
 
@@ -12,19 +12,20 @@ Production code is organized by technical layer under `src/main/java/dev/elibrar
 dev/elibrary/
 ├── LibraryApplication.java         # Boot entry point and UTC Clock
 ├── controller/                     # LibraryController, ApiDocsController
-├── service/                        # Catalog, Identity, Lending, ReservationQueue, Notification
-├── repository/                     # BookRepository and JDBC Store
-├── entity/                         # Book JPA entity
+├── service/                        # Catalog, Identity, Lending, ReservationQueue, Notification, AdminQuery
+├── mapper/                         # Named MyBatis operations (SQL in resources/mapper)
+├── repository/                     # WriterLock transaction concurrency boundary
+├── entity/                         # Book record snapshot
 ├── config/                         # SecurityConfig, OpenApiConfig, Settings
 ├── exception/                      # ApiException and ApiErrors
 ├── job/                            # LibraryJobs scheduling triggers
 ├── bootstrap/                      # SeedData initialization
-└── support/                        # RateLimits
+└── support/                        # RateLimits and QueryResults
 ```
 
-The application entry remains at the root so Spring Boot discovers the subpackages. Controllers own HTTP mapping and validation, services own business rules and transaction boundaries, repositories own persistence access, and entities map database records. Settings and Book state expose read-only getters instead of public fields. Request records remain nested in `LibraryController` to preserve the existing API schemas; most responses are still explicit JDBC projections rather than JPA entities.
+The application entry remains at the root so Spring Boot discovers the subpackages. Controllers own HTTP mapping and validation; services own business rules and transaction boundaries; named Mapper interfaces and matching XML own persistence. `Book` is a plain immutable record; Flyway owns the schema. Request records remain nested in `LibraryController` to preserve existing API schemas, and joined API projections have explicit result maps with field allowlists.
 
-Tests are separated into `src/test/java/dev/elibrary/integration` for HTTP/PostgreSQL workflows and `support` for rate limiting. This remains one Maven application with layered packages, not independently deployed services or automatically enforced domain modules. Some administrative query SQL is still in the controller and can be extracted in a later responsibility-focused refactor.
+Tests are separated into `src/test/java/dev/elibrary/integration` for HTTP/PostgreSQL workflows and `support` for rate limiting. This remains one Maven application with layered packages. Backend administrative queries live in `AdminQueryService` and `AdminQueryMapper`, so controllers contain no SQL. See the [data-access guide](../docs/data-access.md) for a code-reading route and transaction details.
 
 ## Run locally
 
@@ -56,7 +57,7 @@ For administrator bootstrap set **both** `APP_ADMIN_EMAIL` and `APP_ADMIN_PASSWO
 
 ## Transactions and scheduled work
 
-Flyway owns the schema; Hibernate validates it. A partial unique index prevents concurrent active loans of the same book. JPA loads the catalog aggregate; JDBC projections include live availability without per-book round trips. Transactional SQL updates keep the lifecycle explicit.
+Flyway owns schema migrations and validates migration history. MyBatis XML explicitly maps table snapshots and joined API projections, including live availability without per-book queries. Spring transactions bind all Mappers to the same transactional connection. A partial unique index prevents concurrent active loans of the same book.
 
 All domain writers acquire the same PostgreSQL transaction advisory lock. This deliberately serializes writes across application processes, simplifying the joint invariants for loan limits, FIFO reservations, book publication and the last enabled administrator. It favors correctness over high write throughput on a small NAS. A larger deployment should move to carefully ordered aggregate locks; the database constraints and integration tests remain necessary.
 

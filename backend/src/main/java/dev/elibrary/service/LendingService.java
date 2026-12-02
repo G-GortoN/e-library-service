@@ -3,62 +3,48 @@ package dev.elibrary.service;
 import dev.elibrary.config.SecurityConfig;
 import dev.elibrary.config.Settings;
 import dev.elibrary.exception.ApiException;
-import dev.elibrary.repository.Store;
-import java.time.*;
-import java.util.*;
+import dev.elibrary.mapper.LendingMapper;
+import dev.elibrary.mapper.ReservationMapper;
+import dev.elibrary.repository.WriterLock;
+import dev.elibrary.support.QueryResults;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+/**
+ * 借阅领域服务，负责借还、续借、预约和逾期账单的事务编排。
+ *
+ * <p>业务规则在此表达，SQL 由领域 Mapper 执行；写操作统一在 Spring 事务中持有数据库咨询锁。
+ */
 @Service
 public class LendingService {
-  static final String LOAN_VIEW =
-      "select"
-          + " l.id,l.book_id,b.title,b.author,b.cover_url,l.borrowed_at,l.due_at,l.returned_at,l.renewal_count,least(l.fine_cap_minor,greatest(0,floor(extract(epoch"
-          + " from(coalesce(l.returned_at,?::timestamptz)-l.due_at))/86400)::bigint)*l.fine_rate_minor)"
-          + " as fine_amount_minor from loan l join book b on b.id=l.book_id";
-  static final String RESERVATION_VIEW =
-      "select r.id,r.book_id,b.title,b.cover_url,r.status,r.created_at,r.expires_at,case when"
-          + " r.status in ('WAITING','READY') then (select count(*) from reservation p where"
-          + " p.book_id=r.book_id and p.status in ('WAITING','READY') and"
-          + " (p.created_at,p.id)<=(r.created_at,r.id)) else 0 end as position from reservation r"
-          + " join book b on b.id=r.book_id";
-  static final String FINE_VIEW =
-      "select f.id,f.loan_id,b.title as"
-          + " book_title,f.amount_minor,f.waived_minor,f.status,f.created_at from fine f join loan"
-          + " l on l.id=f.loan_id join book b on b.id=l.book_id";
-  public static final String ADMIN_LOAN_VIEW = adminView(LOAN_VIEW, " from loan l ", "l");
-  public static final String ADMIN_RESERVATION_VIEW =
-      adminView(RESERVATION_VIEW, " from reservation r ", "r");
-  public static final String ADMIN_FINE_VIEW = adminView(FINE_VIEW, " from fine f ", "l");
-
-  private static String adminView(String view, String outerFrom, String readerAlias) {
-    int from = view.indexOf(outerFrom);
-    if (from < 0) throw new IllegalArgumentException("Missing outer SELECT boundary");
-    return view.substring(0, from)
-        + ","
-        + readerAlias
-        + ".reader_id,u.display_name as reader_name,u.email as reader_email"
-        + view.substring(from)
-        + " join app_user u on u.id="
-        + readerAlias
-        + ".reader_id";
-  }
-
-  private final Store db;
+  private final LendingMapper loans;
+  private final ReservationMapper reservations;
+  private final WriterLock writerLock;
   private final Clock clock;
   private final Settings settings;
   private final NotificationService notices;
   private final IdentityService identity;
   private final ReservationQueue queue;
 
+  /** 通过构造器显式注入借阅与预约持久化接口及领域协作者。 */
   LendingService(
-      Store db,
+      LendingMapper loans,
+      ReservationMapper reservations,
+      WriterLock writerLock,
       Clock clock,
       Settings settings,
       NotificationService notices,
       IdentityService identity,
       ReservationQueue queue) {
-    this.db = db;
+    this.loans = loans;
+    this.reservations = reservations;
+    this.writerLock = writerLock;
     this.clock = clock;
     this.settings = settings;
     this.notices = notices;
@@ -66,67 +52,74 @@ public class LendingService {
     this.queue = queue;
   }
 
-  private void requireEnabled(long id) {
-    if (db.count("select count(*) from app_user where id=? and enabled and email_verified", id)
-        != 1) throw ApiException.conflict("ACCOUNT_DISABLED", "Account is unavailable / 账号不可用");
+  /** 借阅和预约仅允许已启用且完成邮箱验证的账号。 */
+  private void requireEnabled(long readerId) {
+    if (loans.countAvailableReader(readerId) != 1)
+      throw ApiException.conflict("ACCOUNT_DISABLED", "Account is unavailable / 账号不可用");
   }
 
-  private void requirePublished(long id) {
-    if (db.count("select count(*) from book where id=? and status='PUBLISHED'", id) != 1)
+  /** 只有上架图书可以产生新的借阅、续借或预约。 */
+  private void requirePublished(long bookId) {
+    if (loans.countPublishedBook(bookId) != 1)
       throw ApiException.conflict("BOOK_UNAVAILABLE", "The book is not published / 该书尚未上架");
   }
 
-  private Map<String, Object> owned(long id, long user, boolean admin) {
-    return db.optional(
-            "select * from loan where id=?" + (admin ? "" : " and reader_id=?"),
-            admin ? new Object[] {id} : new Object[] {id, user})
-        .orElseThrow(ApiException::missing);
+  /** 按归属查询借阅；管理员代还可查询其他读者的记录。 */
+  private Map<String, Object> owned(long loanId, long readerId, boolean admin) {
+    return loans.findOwnedLoan(loanId, readerId, admin).orElseThrow(ApiException::missing);
   }
 
+  /** 在同一事务内完成可借校验、借阅登记、预约认领和通知入库。 */
   @Transactional
   public Map<String, Object> borrow(long reader, long bookId) {
-    db.lock();
+    // 先持有事务级写锁，再检查库存与读者额度，防止并发请求同时通过校验。
+    writerLock.lock();
     requireEnabled(reader);
     requirePublished(bookId);
     expireAndAllocate(bookId);
-    if (db.count("select count(*) from loan where reader_id=? and returned_at is null", reader)
-        >= settings.getMaxLoans())
+    if (loans.countActiveByReader(reader) >= settings.getMaxLoans())
       throw ApiException.conflict("LOAN_LIMIT", "Active loan limit reached / 已达到借阅上限");
-    if (db.count("select count(*) from loan where book_id=? and returned_at is null", bookId) > 0)
+    if (loans.countActiveByBook(bookId) > 0)
       throw ApiException.conflict("BORROW_CONFLICT", "Book already borrowed / 图书已被借阅");
-    var ready = db.optional("select * from reservation where book_id=? and status='READY'", bookId);
+
+    // READY 表示图书已为队首读者保留，其他人不能绕过预约队列直接借走。
+    var ready = reservations.findReadyByBook(bookId);
     if (ready.isPresent() && ((Number) ready.get().get("readerId")).longValue() != reader)
       throw ApiException.conflict(
           "RESERVED_FOR_ANOTHER_READER", "Reserved for the queue head / 已为队首读者保留");
     Instant now = clock.instant();
     long id =
-        db.insert(
-            "insert into loan(book_id,reader_id,borrowed_at,due_at,fine_rate_minor,fine_cap_minor)"
-                + " values(?,?,?,?,?,?) returning id",
+        loans.insertLoan(
             bookId,
             reader,
             now,
             now.plus(Duration.ofDays(settings.getLoanDays())),
             settings.getFineRate(),
             settings.getFineCap());
-    ready.ifPresent(
-        r -> db.update("update reservation set status='CLAIMED' where id=?", r.get("id")));
+    ready.ifPresent(r -> reservations.updateStatus(QueryResults.id(r), "CLAIMED"));
+
+    // 此处只写站内通知及邮件发件箱；SMTP 由后台任务在借阅提交后异步处理。
     notices.notify(
         reader,
         "borrowed:" + id,
         "Book borrowed / 借阅成功",
-        "Your loan is due in " + settings.getLoanDays() + " days. / 借期为 " + settings.getLoanDays() + " 天。",
+        "Your loan is due in "
+            + settings.getLoanDays()
+            + " days. / 借期为 "
+            + settings.getLoanDays()
+            + " 天。",
         "BORROWED");
     return loan(id);
   }
 
+  /** 幂等归还借阅，冻结逾期金额并将图书分配给下一位预约读者。 */
   @Transactional
   public void returnLoan(long id, long user, boolean admin) {
-    db.lock();
+    writerLock.lock();
     var row = owned(id, user, admin);
     if (row.get("returnedAt") != null) return;
-    db.update(
-        "update loan set returned_at=? where id=? and returned_at is null", clock.instant(), id);
+    loans.markReturned(id, clock.instant());
+    // 归还时间写入后再计算罚金，使金额以实际归还时刻为准，之后不再增长。
     syncFine(id);
     long reader = ((Number) row.get("readerId")).longValue();
     notices.notify(
@@ -139,124 +132,93 @@ public class LendingService {
     if (admin) identity.audit("LOAN_RETURN", Long.toString(id), "Administrative return");
   }
 
+  /** 校验续借次数和预约队列后，从原到期时间延长借期。 */
   @Transactional
   public Map<String, Object> renew(long id, long user) {
-    db.lock();
+    writerLock.lock();
     var row = owned(id, user, false);
     requireEnabled(user);
     long book = ((Number) row.get("bookId")).longValue();
     requirePublished(book);
     expireAndAllocate(book);
-    if (row.get("returnedAt") != null || !Store.instant(row, "dueAt").isAfter(clock.instant()))
+    if (row.get("returnedAt") != null
+        || !QueryResults.instant(row, "dueAt").isAfter(clock.instant()))
       throw ApiException.conflict(
           "RENEWAL_NOT_ALLOWED", "Returned or overdue loans cannot renew / 已归还或逾期借阅不可续借");
     if (((Number) row.get("renewalCount")).intValue() >= settings.getMaxRenewals()
-        || db.count(
-                "select count(*) from reservation where book_id=? and status in ('WAITING','READY')"
-                    + " and reader_id<>?",
-                book,
-                user)
-            > 0)
+        || reservations.countActiveByOtherReaders(book, user) > 0)
       throw ApiException.conflict(
           "RENEWAL_NOT_ALLOWED", "Renewal limit reached or readers are waiting / 已达续借上限或有人预约");
-    db.update(
-        "update loan set due_at=?,renewal_count=renewal_count+1 where id=?",
-        Store.instant(row, "dueAt").plus(Duration.ofDays(settings.getRenewalDays())),
-        id);
+    loans.renewLoan(
+        id, QueryResults.instant(row, "dueAt").plus(Duration.ofDays(settings.getRenewalDays())));
     return loan(id);
   }
 
+  /** 为暂不可借的图书登记预约，拒绝重复预约和本人已持有的图书。 */
   @Transactional
   public Map<String, Object> reserve(long reader, long book) {
-    db.lock();
+    writerLock.lock();
     requireEnabled(reader);
     requirePublished(book);
     expireAndAllocate(book);
-    if (db.count(
-            "select count(*) from loan where book_id=? and reader_id=? and returned_at is null",
-            book,
-            reader)
-        > 0)
+    if (loans.countActiveByBookAndReader(book, reader) > 0)
       throw ApiException.conflict("ALREADY_BORROWED", "You already borrowed this book / 已借阅此书");
-    if (db.count(
-            "select count(*) from reservation where book_id=? and reader_id=? and status in"
-                + " ('WAITING','READY')",
-            book,
-            reader)
-        > 0)
+    if (reservations.countActiveByBookAndReader(book, reader) > 0)
       throw ApiException.conflict("ALREADY_RESERVED", "You already reserved this book / 已预约此书");
-    if (db.count("select count(*) from loan where book_id=? and returned_at is null", book) == 0
-        && db.count("select count(*) from reservation where book_id=? and status='READY'", book)
-            == 0)
+    if (loans.countActiveByBook(book) == 0 && reservations.countReadyByBook(book) == 0)
       throw ApiException.conflict(
           "BORROW_INSTEAD", "The book can be borrowed immediately / 图书可直接借阅");
-    long id =
-        db.insert(
-            "insert into reservation(book_id,reader_id,status,created_at) values(?,?,'WAITING',?)"
-                + " returning id",
-            book,
-            reader,
-            clock.instant());
-    return db.one(RESERVATION_VIEW + " where r.id=?", id);
+    long id = reservations.insertWaiting(book, reader, clock.instant());
+    return reservations.findViewById(id).orElseThrow(ApiException::missing);
   }
 
+  /** 取消本人的有效预约，并立即尝试唤醒下一位排队者。 */
   @Transactional
   public void cancelReservation(long id, long reader) {
-    db.lock();
-    var row =
-        db.optional("select * from reservation where id=? and reader_id=?", id, reader)
-            .orElseThrow(ApiException::missing);
+    writerLock.lock();
+    var row = reservations.findOwned(id, reader).orElseThrow(ApiException::missing);
     if (Set.of("WAITING", "READY").contains(row.get("status")))
-      db.update("update reservation set status='CANCELLED' where id=?", id);
+      reservations.updateStatus(id, "CANCELLED");
     expireAndAllocate(((Number) row.get("bookId")).longValue());
   }
 
+  /** 在调用方的事务和写锁内推进指定图书的预约队列。 */
   void expireAndAllocate(long book) {
     queue.advance(book);
   }
 
+  /** 返回借阅展示投影，同时按当前时刻计算尚未归还借阅的逾期金额。 */
   Map<String, Object> loan(long id) {
-    return db.one(LOAN_VIEW + " where l.id=?", clock.instant(), id);
+    return loans.findViewById(id, clock.instant()).orElseThrow(ApiException::missing);
   }
 
+  /** 分别列出读者的在借记录或历史记录。 */
   public List<Map<String, Object>> loans(long reader, boolean history) {
-    return db.rows(
-        LOAN_VIEW
-            + " where l.reader_id=? and l.returned_at is "
-            + (history ? "not null" : "null")
-            + " order by l.borrowed_at desc,l.id desc",
-        clock.instant(),
-        reader);
+    return loans.findViewsByReader(reader, history, clock.instant());
   }
 
+  /** 列出读者预约及其在当前有效队列中的位置。 */
   public List<Map<String, Object>> reservations(long reader) {
-    return db.rows(
-        RESERVATION_VIEW + " where r.reader_id=? order by r.created_at desc,r.id desc", reader);
+    return reservations.findViewsByReader(reader);
   }
 
-  private void syncFine(long loan) {
-    var row = loan(loan);
+  /** 按借阅快照费率同步开放账单；已结清或已减免的账单不会被重新覆盖。 */
+  private void syncFine(long loanId) {
+    var row = loan(loanId);
     long amount = ((Number) row.get("fineAmountMinor")).longValue();
-    if (amount > 0)
-      db.update(
-          "insert into fine(loan_id,amount_minor,created_at) values(?,?,?) on conflict(loan_id) do"
-              + " update set amount_minor=excluded.amount_minor where fine.status='OPEN'",
-          loan,
-          amount,
-          clock.instant());
+    if (amount > 0) loans.upsertFine(loanId, amount, clock.instant());
   }
 
+  /** 定时推进预约队列、更新开放账单，并发送可去重的到期提醒。 */
   @Transactional
   public void tick() {
-    db.lock();
-    for (var b :
-        db.rows(
-            "select distinct book_id as id from reservation where status in ('WAITING','READY')"))
-      expireAndAllocate(Store.id(b));
-    for (var row : db.rows("select * from loan where returned_at is null")) {
-      long id = Store.id(row);
-      Instant due = Store.instant(row, "dueAt");
+    writerLock.lock();
+    for (long bookId : reservations.findQueuedBookIds()) expireAndAllocate(bookId);
+    for (var row : loans.findActiveLoans()) {
+      long id = QueryResults.id(row);
+      Instant due = QueryResults.instant(row, "dueAt");
       long reader = ((Number) row.get("readerId")).longValue();
+      // 事件键包含借阅编号和到期时间，重复调度不会重复插入同一到期提醒。
       if (!due.isAfter(clock.instant())) {
         syncFine(id);
         notices.notify(
@@ -275,21 +237,19 @@ public class LendingService {
     }
   }
 
+  /** 先同步未归还借阅的逾期金额，再列出读者的账单。 */
   @Transactional
   public List<Map<String, Object>> fines(long reader) {
-    db.lock();
-    for (var l : db.rows("select id from loan where reader_id=? and returned_at is null", reader))
-      syncFine(Store.id(l));
-    return db.rows(FINE_VIEW + " where l.reader_id=? order by f.created_at desc", reader);
+    writerLock.lock();
+    for (long loanId : loans.findActiveLoanIdsByReader(reader)) syncFine(loanId);
+    return loans.findFineViewsByReader(reader);
   }
 
+  /** 对已归还借阅执行账单减免或演示结清，同时保留审计记录。 */
   @Transactional
   public Map<String, Object> adjust(long fine, long amount, String reason, boolean settle) {
-    db.lock();
-    var row =
-        db.one(
-            "select f.*,l.returned_at from fine f join loan l on l.id=f.loan_id where f.id=?",
-            fine);
+    writerLock.lock();
+    var row = loans.findFineForAdjustment(fine).orElseThrow(ApiException::missing);
     if (row.get("returnedAt") == null)
       throw ApiException.conflict("RETURN_FIRST", "Return the book before settling / 请先归还图书再处理账单");
     if (!"OPEN".equals(row.get("status")))
@@ -298,7 +258,7 @@ public class LendingService {
         ((Number) row.get("amountMinor")).longValue()
             - ((Number) row.get("waivedMinor")).longValue();
     if (settle) {
-      db.update("update fine set status='SETTLED' where id=?", fine);
+      loans.markFineSettled(fine);
       identity.audit(
           "FINE_DEMO_SETTLE", Long.toString(fine), "Demonstration only; no payment processed");
     } else {
@@ -307,21 +267,11 @@ public class LendingService {
           || reason == null
           || reason.isBlank()
           || reason.length() > 500) throw ApiException.bad("Invalid adjustment / 减免金额或原因无效");
-      db.update(
-          "insert into fine_adjustment(fine_id,actor_id,amount_minor,reason,created_at)"
-              + " values(?,?,?,?,?)",
-          fine,
-          SecurityConfig.user().id(),
-          amount,
-          reason,
-          clock.instant());
-      db.update(
-          "update fine set waived_minor=waived_minor+?,status=? where id=?",
-          amount,
-          amount == balance ? "WAIVED" : "OPEN",
-          fine);
+      // 明细、余额和审计共用当前事务，避免出现已减余额却没有操作依据的情况。
+      loans.insertFineAdjustment(fine, SecurityConfig.user().id(), amount, reason, clock.instant());
+      loans.waiveFine(fine, amount, amount == balance ? "WAIVED" : "OPEN");
       identity.audit("FINE_WAIVE", Long.toString(fine), reason);
     }
-    return db.one(FINE_VIEW + " where f.id=?", fine);
+    return loans.findFineViewById(fine).orElseThrow(ApiException::missing);
   }
 }

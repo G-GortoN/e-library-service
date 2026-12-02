@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.elibrary.mapper.ReservationMapper">
+  <resultMap id="reservationState" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="bookId" column="book_id" javaType="java.lang.Long"/>
+    <result property="readerId" column="reader_id" javaType="java.lang.Long"/>
+    <result property="status" column="status" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+    <result property="readyAt" column="ready_at" javaType="java.time.Instant"/>
+    <result property="expiresAt" column="expires_at" javaType="java.time.Instant"/>
+  </resultMap>
+
+  <resultMap id="queueEntry" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="readerId" column="reader_id" javaType="java.lang.Long"/>
+  </resultMap>
+
+  <resultMap id="reservationView" type="java.util.LinkedHashMap" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="bookId" column="book_id" javaType="java.lang.Long"/>
+    <result property="title" column="title" javaType="java.lang.String"/>
+    <result property="coverUrl" column="cover_url" javaType="java.lang.String"/>
+    <result property="status" column="status" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+    <result property="expiresAt" column="expires_at" javaType="java.time.Instant"/>
+    <result property="position" column="position" javaType="java.lang.Long"/>
+  </resultMap>
+
+  <sql id="reservationStateColumns">
+    id, book_id, reader_id, status, created_at, ready_at, expires_at
+  </sql>
+
+  <!-- 只把 WAITING/READY 算入队列，已完成或取消的记录保留历史但位置归零。 -->
+  <sql id="reservationViewSelect">
+    SELECT r.id, r.book_id, b.title, b.cover_url, r.status, r.created_at, r.expires_at,
+           CASE WHEN r.status IN ('WAITING', 'READY') THEN
+             (SELECT COUNT(*) FROM reservation p
+              WHERE p.book_id = r.book_id AND p.status IN ('WAITING', 'READY')
+                AND (p.created_at, p.id) &lt;= (r.created_at, r.id))
+           ELSE 0 END AS position
+    FROM reservation r JOIN book b ON b.id = r.book_id
+  </sql>
+
+  <select id="findExpiredReady" resultMap="queueEntry">
+    SELECT id, reader_id FROM reservation
+    WHERE book_id = #{bookId} AND status = 'READY' AND expires_at &lt;= #{now,jdbcType=TIMESTAMP}
+  </select>
+
+  <update id="updateStatus">
+    UPDATE reservation SET status = #{status} WHERE id = #{reservationId}
+  </update>
+
+  <select id="countReadyByBook" resultType="long">
+    SELECT COUNT(*) FROM reservation WHERE book_id = #{bookId} AND status = 'READY'
+  </select>
+
+  <select id="findReadyByBook" resultMap="reservationState">
+    SELECT <include refid="reservationStateColumns"/> FROM reservation
+    WHERE book_id = #{bookId} AND status = 'READY'
+  </select>
+
+  <select id="findNextWaiting" resultMap="queueEntry">
+    SELECT r.id, r.reader_id FROM reservation r JOIN app_user u ON u.id = r.reader_id
+    WHERE r.book_id = #{bookId} AND r.status = 'WAITING' AND u.enabled
+    ORDER BY r.created_at, r.id LIMIT 1
+  </select>
+
+  <update id="markReady">
+    UPDATE reservation
+    SET status = 'READY', ready_at = #{readyAt,jdbcType=TIMESTAMP}, expires_at = #{expiresAt,jdbcType=TIMESTAMP}
+    WHERE id = #{reservationId}
+  </update>
+
+  <select id="countActiveByOtherReaders" resultType="long">
+    SELECT COUNT(*) FROM reservation
+    WHERE book_id = #{bookId} AND status IN ('WAITING', 'READY') AND reader_id &lt;&gt; #{readerId}
+  </select>
+
+  <select id="countActiveByBookAndReader" resultType="long">
+    SELECT COUNT(*) FROM reservation
+    WHERE book_id = #{bookId} AND reader_id = #{readerId} AND status IN ('WAITING', 'READY')
+  </select>
+
+  <select id="insertWaiting" resultType="long" affectData="true" flushCache="true">
+    INSERT INTO reservation(book_id, reader_id, status, created_at)
+    VALUES(#{bookId}, #{readerId}, 'WAITING', #{createdAt,jdbcType=TIMESTAMP}) RETURNING id
+  </select>
+
+  <select id="findOwned" resultMap="reservationState">
+    SELECT <include refid="reservationStateColumns"/> FROM reservation
+    WHERE id = #{reservationId} AND reader_id = #{readerId}
+  </select>
+
+  <select id="findViewById" resultMap="reservationView">
+    <include refid="reservationViewSelect"/> WHERE r.id = #{reservationId}
+  </select>
+
+  <select id="findViewsByReader" resultMap="reservationView">
+    <include refid="reservationViewSelect"/> WHERE r.reader_id = #{readerId}
+    ORDER BY r.created_at DESC, r.id DESC
+  </select>
+
+  <select id="findQueuedBookIds" resultType="long">
+    SELECT DISTINCT book_id FROM reservation WHERE status IN ('WAITING', 'READY')
+  </select>
+</mapper>

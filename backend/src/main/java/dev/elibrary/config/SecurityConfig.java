@@ -1,7 +1,7 @@
 package dev.elibrary.config;
 
 import dev.elibrary.exception.ApiException;
-import dev.elibrary.repository.Store;
+import dev.elibrary.mapper.IdentityMapper;
 import jakarta.servlet.*;
 import jakarta.servlet.http.*;
 import java.io.IOException;
@@ -20,29 +20,36 @@ import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository;
 import org.springframework.web.filter.OncePerRequestFilter;
 
+/** 配置会话认证、CSRF 与角色授权，并在每次请求时重新核对会话有效性。 */
 @Configuration
 public class SecurityConfig {
-  public record SessionUser(long id, String email, String role, long version) implements Serializable {}
+  /** 会话中保存的最小身份快照；版本号用于密码或权限变更后撤销旧会话。 */
+  public record SessionUser(long id, String email, String role, long version)
+      implements Serializable {}
 
+  /** 使用 BCrypt 成本因子 12 保存密码摘要。 */
   @Bean
   PasswordEncoder passwordEncoder() {
     return new BCryptPasswordEncoder(12);
   }
 
+  /** 将认证上下文保存到服务器端 HTTP Session。 */
   @Bean
   HttpSessionSecurityContextRepository contextRepository() {
     return new HttpSessionSecurityContextRepository();
   }
 
+  /** 将 CSRF 令牌绑定到当前会话。 */
   @Bean
   HttpSessionCsrfTokenRepository csrfRepository() {
     return new HttpSessionCsrfTokenRepository();
   }
 
+  /** 建立公共接口、登录接口与管理员接口的访问规则及统一安全错误响应。 */
   @Bean
   SecurityFilterChain filterChain(
       HttpSecurity http,
-      Store store,
+      IdentityMapper identities,
       HttpSessionSecurityContextRepository contexts,
       HttpSessionCsrfTokenRepository csrf)
       throws Exception {
@@ -90,10 +97,11 @@ public class SecurityConfig {
         .logout(l -> l.disable())
         .formLogin(f -> f.disable())
         .httpBasic(b -> b.disable())
-        .addFilterAfter(new FreshSessionFilter(store), SecurityContextHolderFilter.class);
+        .addFilterAfter(new FreshSessionFilter(identities), SecurityContextHolderFilter.class);
     return http.build();
   }
 
+  /** 获取已登录用户；没有会话时抛出统一的未认证错误。 */
   public static SessionUser user() {
     var auth = SecurityContextHolder.getContext().getAuthentication();
     if (auth == null || !(auth.getPrincipal() instanceof SessionUser user))
@@ -102,11 +110,13 @@ public class SecurityConfig {
     return user;
   }
 
+  /** 获取可选用户身份，允许公开目录接口处理匿名访问。 */
   public static SessionUser optionalUser() {
     var auth = SecurityContextHolder.getContext().getAuthentication();
     return auth != null && auth.getPrincipal() instanceof SessionUser user ? user : null;
   }
 
+  /** 在请求尚未进入控制器时输出一致的 Problem JSON 安全错误。 */
   static void writeError(HttpServletResponse res, int status, String code, String message)
       throws IOException {
     res.setStatus(status);
@@ -124,21 +134,24 @@ public class SecurityConfig {
                 + "\"}");
   }
 
+  /** 每次请求核对数据库中的启用状态和会话版本，及时撤销旧登录。 */
   static class FreshSessionFilter extends OncePerRequestFilter {
-    private final Store store;
+    private final IdentityMapper identities;
 
-    FreshSessionFilter(Store store) {
-      this.store = store;
+    /** 注入轻量账号状态查询。 */
+    FreshSessionFilter(IdentityMapper identities) {
+      this.identities = identities;
     }
 
+    /** 状态失效时清理认证和 Session，再交由后续过滤器执行授权。 */
     @Override
     protected void doFilterInternal(
         HttpServletRequest request, HttpServletResponse response, FilterChain chain)
         throws ServletException, IOException {
       var user = optionalUser();
       if (user != null) {
-        var row =
-            store.optional("select enabled,session_version from app_user where id=?", user.id());
+        // 读取当前数据库状态，不信任会话里可能已经过时的启用状态或权限快照。
+        var row = identities.findSessionState(user.id());
         if (row.isEmpty()
             || !Boolean.TRUE.equals(row.get().get("enabled"))
             || ((Number) row.get().get("sessionVersion")).longValue() != user.version()) {

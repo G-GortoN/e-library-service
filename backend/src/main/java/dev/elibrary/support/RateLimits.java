@@ -6,17 +6,21 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
+/** 单实例内存限流器，按请求维度限制一分钟内的尝试次数，适合当前 NAS 部署规模。 */
 @Component
 public class RateLimits {
+  /** 单个限流键的窗口起点和已尝试次数。 */
   record Window(long start, int count) {}
 
   private final ConcurrentHashMap<String, Window> windows = new ConcurrentHashMap<>();
   private final Clock clock;
 
+  /** 注入可替换时钟，便于精确验证窗口边界。 */
   public RateLimits(Clock clock) {
     this.clock = clock;
   }
 
+  /** 原子更新指定键的计数，超过限额时返回 HTTP 429。 */
   public void check(String key, int limit) {
     long now = clock.millis();
     if (windows.size() > 10000)

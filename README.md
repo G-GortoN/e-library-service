@@ -44,11 +44,13 @@ HTTPS reverse proxy / optional Funnel
 ```
 
 - Frontend: React 19, TypeScript, Vite 8, React Router, TanStack Query and Ant Design 6.
-- Backend: Java 21, Spring Boot 4, Spring MVC/Security, JPA/JDBC, Flyway and OpenAPI.
+- Backend: Java 21, Spring Boot 4, Spring MVC/Security, MyBatis, Flyway and OpenAPI.
 - Database: PostgreSQL 17. Notification state and scheduled work share the database; no Redis or message broker is required.
 - Runtime: Docker Compose with `web`, `api` and `db`; media, database and certificate data persist independently of images. Node.js is a build dependency.
 
 The reader application uses warm off-white, deep green and restrained terracotta with book-cover grids. The administration console shares the theme with tables, status labels and editing drawers.
+
+Backend SQL lives in domain-specific MyBatis XML files. Controllers delegate to application services, which own transaction boundaries and business rules. See the [data-access and code-reading guide](docs/data-access.md) for the borrowing path, result mapping and concurrency design.
 
 ## Local development
 
@@ -83,7 +85,7 @@ Open `http://localhost:5173`; local test mail is available at `http://localhost:
 
 | Check | Recorded result |
 | --- | --- |
-| Backend | CI: 16 passing tests, comprising 15 HTTP/PostgreSQL integration tests and one rate-limit unit test; no failures, errors or skips |
+| Backend | MyBatis migration: local clean verification passed 20 tests (19 HTTP/PostgreSQL integration tests and one rate-limit unit test); no failures, errors or skips |
 | Frontend | Seven tests, TypeScript checking and production build passed |
 | Local bilingual browser | Reader and seven administration routes, language persistence, validation switching, 320–1440 px catalog layouts and authenticated borrowing/return passed |
 | Local account and email flows | Captured-mail registration/verification, password recovery and old-session revocation passed |

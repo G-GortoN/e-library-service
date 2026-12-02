@@ -10,10 +10,6 @@ spring:
     password: ${DATABASE_PASSWORD:}
     hikari:
       maximum-pool-size: 6
-  jpa:
-    open-in-view: false
-    hibernate:
-      ddl-auto: validate
   flyway:
     enabled: true
   mail:
@@ -73,6 +69,15 @@ app:
   reservation-hours: ${APP_RESERVATION_HOURS:48}
   fine-rate-minor: ${APP_FINE_RATE_MINOR:10}
   fine-cap-minor: ${APP_FINE_CAP_MINOR:1000}
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    # Explicit result maps define public fields; null fields remain present in JSON responses.
+    call-setters-on-nulls: true
+    # Repeated reads after another mapper writes must observe the current transaction state.
+    local-cache-scope: STATEMENT
+    cache-enabled: false
 
 springdoc:
   swagger-ui:

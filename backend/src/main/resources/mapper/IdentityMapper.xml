@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.elibrary.mapper.IdentityMapper">
+  <!-- 显式列出响应字段，防止账号表新增敏感字段后自动泄露到接口。 -->
+  <resultMap id="publicUser" type="map" autoMapping="false">
+    <id column="id" property="id" javaType="java.lang.Long"/>
+    <result column="email" property="email" javaType="java.lang.String"/>
+    <result column="display_name" property="displayName" javaType="java.lang.String"/>
+    <result column="role" property="role" javaType="java.lang.String"/>
+    <result column="enabled" property="enabled" javaType="java.lang.Boolean"/>
+    <result column="email_verified" property="emailVerified" javaType="java.lang.Boolean"/>
+  </resultMap>
+  <resultMap id="credentials" type="map" extends="publicUser" autoMapping="false">
+    <result column="password_hash" property="passwordHash" javaType="java.lang.String"/>
+    <result column="session_version" property="sessionVersion" javaType="java.lang.Long"/>
+    <result column="created_at" property="createdAt" javaType="java.time.Instant"/>
+  </resultMap>
+  <resultMap id="registration" type="map" autoMapping="false">
+    <id column="id" property="id" javaType="java.lang.Long"/>
+    <result column="enabled" property="enabled" javaType="java.lang.Boolean"/>
+    <result column="email_verified" property="emailVerified" javaType="java.lang.Boolean"/>
+  </resultMap>
+  <resultMap id="tokenOwner" type="map" autoMapping="false">
+    <id column="id" property="id" javaType="java.lang.Long"/>
+    <result column="user_id" property="userId" javaType="java.lang.Long"/>
+  </resultMap>
+  <resultMap id="reservationIdentity" type="map" autoMapping="false">
+    <id column="id" property="id" javaType="java.lang.Long"/>
+    <result column="book_id" property="bookId" javaType="java.lang.Long"/>
+  </resultMap>
+  <resultMap id="sessionState" type="map" autoMapping="false">
+    <result column="enabled" property="enabled" javaType="java.lang.Boolean"/>
+    <result column="session_version" property="sessionVersion" javaType="java.lang.Long"/>
+  </resultMap>
+
+  <select id="findPublicUser" resultMap="publicUser">
+    SELECT id, email, display_name, role, enabled, email_verified
+    FROM app_user WHERE id = #{id}
+  </select>
+  <select id="findCredentialsByEmail" resultMap="credentials">
+    SELECT id, email, display_name, role, enabled, email_verified,
+           password_hash, session_version, created_at
+    FROM app_user WHERE email = #{email}
+  </select>
+  <select id="findRegistrationByEmail" resultMap="registration">
+    SELECT id, enabled, email_verified FROM app_user WHERE email = #{email}
+  </select>
+  <select id="findEnabledUserIdByEmail" resultType="long">
+    SELECT id FROM app_user WHERE email = #{email} AND enabled = true
+  </select>
+  <!-- RETURNING 与插入在同一条语句中执行；affectData 让 MyBatis 正确标记写事务。 -->
+  <select id="insertUser" resultType="long" affectData="true" flushCache="true">
+    INSERT INTO app_user(email, display_name, password_hash, role, email_verified)
+    VALUES (#{email}, #{name}, #{passwordHash}, #{role}, #{verified})
+    RETURNING id
+  </select>
+  <update id="invalidateTokens">
+    UPDATE account_token SET used_at = #{usedAt}
+    WHERE user_id = #{userId} AND purpose = #{purpose} AND used_at IS NULL
+  </update>
+  <insert id="insertToken">
+    INSERT INTO account_token(user_id, token_hash, purpose, expires_at)
+    VALUES (#{userId}, #{tokenHash}, #{purpose}, #{expiresAt})
+  </insert>
+  <select id="findUsableToken" resultMap="tokenOwner">
+    SELECT id, user_id FROM account_token
+    WHERE token_hash = #{tokenHash} AND purpose = #{purpose}
+      AND used_at IS NULL AND expires_at &gt; #{now}
+  </select>
+  <update id="markTokenUsed">
+    UPDATE account_token SET used_at = #{usedAt} WHERE id = #{id}
+  </update>
+  <update id="verifyEmail">
+    UPDATE app_user SET email_verified = true WHERE id = #{userId}
+  </update>
+  <update id="resetPasswordAndVerify">
+    UPDATE app_user
+    SET password_hash = #{passwordHash}, email_verified = true,
+        session_version = session_version + 1
+    WHERE id = #{userId}
+  </update>
+  <update id="updateDisplayName">
+    UPDATE app_user SET display_name = #{name} WHERE id = #{id}
+  </update>
+  <select id="findPasswordHash" resultType="string">
+    SELECT password_hash FROM app_user WHERE id = #{id}
+  </select>
+  <update id="changePassword">
+    UPDATE app_user SET password_hash = #{passwordHash}, session_version = session_version + 1
+    WHERE id = #{id}
+  </update>
+  <select id="countByEmail" resultType="long">
+    SELECT count(*) FROM app_user WHERE email = #{email}
+  </select>
+  <select id="countEnabledAdmins" resultType="long">
+    SELECT count(*) FROM app_user WHERE role = 'ADMIN' AND enabled = true
+  </select>
+  <update id="updateUser">
+    UPDATE app_user
+    SET enabled = #{enabled}, role = #{role}, display_name = #{name},
+        session_version = session_version + 1
+    WHERE id = #{id}
+  </update>
+  <select id="findActiveReservationsByReader" resultMap="reservationIdentity">
+    SELECT id, book_id FROM reservation
+    WHERE reader_id = #{readerId} AND status IN ('WAITING', 'READY')
+  </select>
+  <update id="cancelActiveReservationsByReader">
+    UPDATE reservation SET status = 'CANCELLED'
+    WHERE reader_id = #{readerId} AND status IN ('WAITING', 'READY')
+  </update>
+  <insert id="insertAudit">
+    INSERT INTO audit_log(actor_id, action, target, detail, created_at)
+    VALUES (#{actorId,jdbcType=BIGINT}, #{action}, #{target}, #{detail}, #{createdAt})
+  </insert>
+  <select id="findSessionState" resultMap="sessionState">
+    SELECT enabled, session_version FROM app_user WHERE id = #{id}
+  </select>
+</mapper>

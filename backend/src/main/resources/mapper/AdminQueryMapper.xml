@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.elibrary.mapper.AdminQueryMapper">
+  <!-- Map 投影也显式映射，避免下划线字段、时间类型和敏感列隐式进入 API 响应。 -->
+  <resultMap id="stats" type="map" autoMapping="false">
+    <result property="books" column="books" javaType="java.lang.Long"/>
+    <result property="users" column="users" javaType="java.lang.Long"/>
+    <result property="activeLoans" column="active_loans" javaType="java.lang.Long"/>
+    <result property="overdueLoans" column="overdue_loans" javaType="java.lang.Long"/>
+    <result property="reservations" column="reservations" javaType="java.lang.Long"/>
+    <result property="outstandingFineMinor" column="outstanding_fine_minor" javaType="java.lang.Long"/>
+  </resultMap>
+  <resultMap id="user" type="map" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="email" column="email" javaType="java.lang.String"/>
+    <result property="displayName" column="display_name" javaType="java.lang.String"/>
+    <result property="role" column="role" javaType="java.lang.String"/>
+    <result property="enabled" column="enabled" javaType="java.lang.Boolean"/>
+    <result property="emailVerified" column="email_verified" javaType="java.lang.Boolean"/>
+  </resultMap>
+  <resultMap id="loan" type="map" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="bookId" column="book_id" javaType="java.lang.Long"/>
+    <result property="title" column="title" javaType="java.lang.String"/>
+    <result property="author" column="author" javaType="java.lang.String"/>
+    <result property="coverUrl" column="cover_url" javaType="java.lang.String"/>
+    <result property="borrowedAt" column="borrowed_at" javaType="java.time.Instant"/>
+    <result property="dueAt" column="due_at" javaType="java.time.Instant"/>
+    <result property="returnedAt" column="returned_at" javaType="java.time.Instant"/>
+    <result property="renewalCount" column="renewal_count" javaType="java.lang.Integer"/>
+    <result property="fineAmountMinor" column="fine_amount_minor" javaType="java.lang.Long"/>
+    <result property="readerId" column="reader_id" javaType="java.lang.Long"/>
+    <result property="readerName" column="reader_name" javaType="java.lang.String"/>
+    <result property="readerEmail" column="reader_email" javaType="java.lang.String"/>
+  </resultMap>
+  <resultMap id="reservation" type="map" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="bookId" column="book_id" javaType="java.lang.Long"/>
+    <result property="title" column="title" javaType="java.lang.String"/>
+    <result property="coverUrl" column="cover_url" javaType="java.lang.String"/>
+    <result property="status" column="status" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+    <result property="expiresAt" column="expires_at" javaType="java.time.Instant"/>
+    <result property="position" column="position" javaType="java.lang.Long"/>
+    <result property="readerId" column="reader_id" javaType="java.lang.Long"/>
+    <result property="readerName" column="reader_name" javaType="java.lang.String"/>
+    <result property="readerEmail" column="reader_email" javaType="java.lang.String"/>
+  </resultMap>
+  <resultMap id="fine" type="map" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="loanId" column="loan_id" javaType="java.lang.Long"/>
+    <result property="bookTitle" column="book_title" javaType="java.lang.String"/>
+    <result property="amountMinor" column="amount_minor" javaType="java.lang.Long"/>
+    <result property="waivedMinor" column="waived_minor" javaType="java.lang.Long"/>
+    <result property="status" column="status" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+    <result property="readerId" column="reader_id" javaType="java.lang.Long"/>
+    <result property="readerName" column="reader_name" javaType="java.lang.String"/>
+    <result property="readerEmail" column="reader_email" javaType="java.lang.String"/>
+  </resultMap>
+  <resultMap id="audit" type="map" autoMapping="false">
+    <id property="id" column="id" javaType="java.lang.Long"/>
+    <result property="actor" column="actor" javaType="java.lang.String"/>
+    <result property="action" column="action" javaType="java.lang.String"/>
+    <result property="target" column="target" javaType="java.lang.String"/>
+    <result property="detail" column="detail" javaType="java.lang.String"/>
+    <result property="createdAt" column="created_at" javaType="java.time.Instant"/>
+  </resultMap>
+
+  <select id="selectStats" resultMap="stats">
+    SELECT (SELECT count(*) FROM book) AS books,
+           (SELECT count(*) FROM app_user) AS users,
+           (SELECT count(*) FROM loan WHERE returned_at IS NULL) AS active_loans,
+           (SELECT count(*) FROM loan WHERE returned_at IS NULL AND due_at &lt; #{now}) AS overdue_loans,
+           (SELECT count(*) FROM reservation WHERE status IN ('WAITING','READY')) AS reservations,
+           (SELECT coalesce(sum(amount_minor-waived_minor),0) FROM fine WHERE status='OPEN') AS outstanding_fine_minor
+  </select>
+  <sql id="userFilter">
+    WHERE lower(email) LIKE #{match} OR lower(display_name) LIKE #{match}
+  </sql>
+  <select id="selectUsers" resultMap="user">
+    SELECT id,email,display_name,role,enabled,email_verified FROM app_user
+    <include refid="userFilter"/>
+    ORDER BY id DESC LIMIT #{limit} OFFSET #{offset}
+  </select>
+  <select id="countUsers" resultType="long">
+    SELECT count(*) FROM app_user <include refid="userFilter"/>
+  </select>
+  <select id="selectLoans" resultMap="loan">
+    SELECT l.id,l.book_id,b.title,b.author,b.cover_url,l.borrowed_at,l.due_at,l.returned_at,l.renewal_count,
+           least(l.fine_cap_minor,greatest(0,floor(extract(epoch FROM
+             (coalesce(l.returned_at,#{now}::timestamptz)-l.due_at))/86400)::bigint)*l.fine_rate_minor) AS fine_amount_minor,
+           l.reader_id,u.display_name AS reader_name,u.email AS reader_email
+    FROM loan l JOIN book b ON b.id=l.book_id JOIN app_user u ON u.id=l.reader_id
+    ORDER BY l.id DESC LIMIT #{limit} OFFSET #{offset}
+  </select>
+  <select id="countLoans" resultType="long">SELECT count(*) FROM loan</select>
+  <select id="selectReservations" resultMap="reservation">
+    SELECT r.id,r.book_id,b.title,b.cover_url,r.status,r.created_at,r.expires_at,
+           CASE WHEN r.status IN ('WAITING','READY') THEN
+             (SELECT count(*) FROM reservation p WHERE p.book_id=r.book_id
+               AND p.status IN ('WAITING','READY') AND (p.created_at,p.id) &lt;= (r.created_at,r.id))
+             ELSE 0 END AS position,
+           r.reader_id,u.display_name AS reader_name,u.email AS reader_email
+    FROM reservation r JOIN book b ON b.id=r.book_id JOIN app_user u ON u.id=r.reader_id
+    ORDER BY r.id DESC LIMIT #{limit} OFFSET #{offset}
+  </select>
+  <select id="countReservations" resultType="long">SELECT count(*) FROM reservation</select>
+  <select id="selectFines" resultMap="fine">
+    SELECT f.id,f.loan_id,b.title AS book_title,f.amount_minor,f.waived_minor,f.status,f.created_at,
+           l.reader_id,u.display_name AS reader_name,u.email AS reader_email
+    FROM fine f JOIN loan l ON l.id=f.loan_id JOIN book b ON b.id=l.book_id JOIN app_user u ON u.id=l.reader_id
+    ORDER BY f.id DESC LIMIT #{limit} OFFSET #{offset}
+  </select>
+  <select id="countFines" resultType="long">SELECT count(*) FROM fine</select>
+  <select id="selectAudit" resultMap="audit">
+    SELECT a.id,coalesce(u.display_name,'System') AS actor,a.action,a.target,a.detail,a.created_at
+    FROM audit_log a LEFT JOIN app_user u ON u.id=a.actor_id
+    ORDER BY a.id DESC LIMIT #{limit} OFFSET #{offset}
+  </select>
+  <select id="countAudit" resultType="long">SELECT count(*) FROM audit_log</select>
+</mapper>

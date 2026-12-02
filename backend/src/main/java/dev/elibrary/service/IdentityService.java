@@ -3,7 +3,9 @@ package dev.elibrary.service;
 import dev.elibrary.config.SecurityConfig;
 import dev.elibrary.config.Settings;
 import dev.elibrary.exception.ApiException;
-import dev.elibrary.repository.Store;
+import dev.elibrary.mapper.IdentityMapper;
+import dev.elibrary.repository.WriterLock;
+import dev.elibrary.support.QueryResults;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.time.*;
@@ -13,24 +15,28 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+/** 账号领域服务：协调身份校验、一次性令牌、会话失效和管理员账号变更。 */
 @Service
 public class IdentityService {
-  public static final String USER_COLUMNS = "id,email,display_name,role,enabled,email_verified";
-  private final Store db;
+  private final IdentityMapper identities;
+  private final WriterLock writerLock;
   private final PasswordEncoder passwords;
   private final Clock clock;
   private final NotificationService notices;
   private final Settings settings;
   private final ReservationQueue queue;
 
+  /** 注入账号存储、密码编码器、时钟和通知、预约协作服务。 */
   IdentityService(
-      Store db,
+      IdentityMapper identities,
+      WriterLock writerLock,
       PasswordEncoder passwords,
       Clock clock,
       NotificationService notices,
       Settings settings,
       ReservationQueue queue) {
-    this.db = db;
+    this.identities = identities;
+    this.writerLock = writerLock;
     this.passwords = passwords;
     this.clock = clock;
     this.notices = notices;
@@ -38,12 +44,15 @@ public class IdentityService {
     this.queue = queue;
   }
 
+  /** 返回可公开给当前用户的资料，排除密码摘要和令牌。 */
   public Map<String, Object> me(long id) {
-    return db.one("select " + USER_COLUMNS + " from app_user where id=?", id);
+    return Optional.ofNullable(identities.findPublicUser(id)).orElseThrow(ApiException::missing);
   }
 
+  /** 核对登录凭据及账号状态，返回建立会话所需的内部资料。 */
   public Map<String, Object> credentials(String email, String password) {
-    var row = db.optional("select * from app_user where email=?", normalizeEmail(email));
+    var row = identities.findCredentialsByEmail(normalizeEmail(email));
+    // 不存在的邮箱也执行 BCrypt 比对，降低通过响应耗时枚举账号的风险。
     String hash =
         row.map(r -> r.get("passwordHash").toString())
             .orElse("$2a$12$2DySoU7B4i5xFj3i/SZ0neJ2Kaqb2xbmUfjJ0t8oNcGnkWTw2GttS");
@@ -57,62 +66,51 @@ public class IdentityService {
     return row.get();
   }
 
+  /** 创建待验证读者；重复请求使用相同响应，避免泄露邮箱是否存在。 */
   @Transactional
   public void register(String email, String name, String password) {
-    db.lock();
+    writerLock.lock();
     ensureMail();
     email = normalizeEmail(email);
     validateName(name);
     validatePassword(password);
-    // Do not reveal whether an address already exists.
-    var existing =
-        db.optional("select id,email_verified,enabled from app_user where email=?", email);
+    // 已注册和未注册的邮箱对外使用相同响应，避免枚举账号。
+    var existing = identities.findRegistrationByEmail(email);
     if (existing.isPresent()) {
       if (Boolean.TRUE.equals(existing.get().get("enabled"))
           && !Boolean.TRUE.equals(existing.get().get("emailVerified"))) {
-        long userId = Store.id(existing.get());
-        // The address may have been preregistered by somebody else. Never activate its old
-        // password through a replacement verification email: the mailbox owner must choose a new
-        // password after proving ownership via the recovery link.
-        db.update(
-            "update account_token set used_at=? where user_id=? and purpose='VERIFY' and used_at"
-                + " is null",
-            clock.instant(),
-            userId);
+        long userId = QueryResults.id(existing.get());
+        // 防止他人预注册邮箱后，由真正邮箱持有者误激活攻击者设置的旧密码。
+        // 重复申请改走找回流程，邮箱持有者验证所有权后必须自行设置新密码。
+        identities.invalidateTokens(userId, "VERIFY", clock.instant());
         issueToken(userId, "RESET");
       }
       return;
     }
     long id =
-        db.insert(
-            "insert into app_user(email,display_name,password_hash,role) values(?,?,?,'READER')"
-                + " returning id",
-            email,
-            name.strip(),
-            passwords.encode(password));
+        identities.insertUser(email, name.strip(), passwords.encode(password), "READER", false);
     issueToken(id, "VERIFY");
   }
 
+  /** 为有效账号申请找回密码链接，外部响应不暴露账号是否存在。 */
   @Transactional
   public void resetRequest(String email) {
-    db.lock();
+    writerLock.lock();
     ensureMail();
-    db.optional("select id from app_user where email=? and enabled=true", normalizeEmail(email))
-        .ifPresent(r -> issueToken(Store.id(r), "RESET"));
+    identities
+        .findEnabledUserIdByEmail(normalizeEmail(email))
+        .ifPresent(userId -> issueToken(userId, "RESET"));
   }
 
+  /** 使同用途旧令牌失效，再保存新令牌摘要和待发送邮件。 */
   private void issueToken(long userId, String purpose) {
     byte[] random = new byte[32];
     new SecureRandom().nextBytes(random);
     String token = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
     Instant now = clock.instant();
-    db.update(
-        "update account_token set used_at=? where user_id=? and purpose=? and used_at is null",
-        now,
-        userId,
-        purpose);
-    db.update(
-        "insert into account_token(user_id,token_hash,purpose,expires_at) values(?,?,?,?)",
+    // 旧令牌失效、新摘要和邮件任务在调用方事务中一起提交。原始令牌只进入邮件正文。
+    identities.invalidateTokens(userId, purpose, now);
+    identities.insertToken(
         userId,
         hash(token),
         purpose,
@@ -137,7 +135,7 @@ public class IdentityService {
     String subject =
         purpose.equals("VERIFY") ? "Verify your email / 验证邮箱" : "Reset your password / 重置密码";
     notices.email(
-        db.one("select email from app_user where id=?", userId).get("email").toString(),
+        me(userId).get("email").toString(),
         subject,
         subject
             + "\n\n"
@@ -147,85 +145,77 @@ public class IdentityService {
         "token:" + hash(token));
   }
 
+  /** 一次性消费验证链接并标记邮箱所有权已确认。 */
   @Transactional
   public void verify(String token) {
-    db.lock();
+    writerLock.lock();
     var row = consumeToken(token, "VERIFY");
-    db.update("update app_user set email_verified=true where id=?", row.get("userId"));
+    identities.verifyEmail(((Number) row.get("userId")).longValue());
   }
 
+  /** 消费找回链接，替换密码并使已有会话失效。 */
   @Transactional
   public void reset(String token, String password) {
-    db.lock();
+    writerLock.lock();
     validatePassword(password);
     var row = consumeToken(token, "RESET");
-    db.update(
-        "update app_user set password_hash=?,email_verified=true,session_version=session_version+1"
-            + " where id=?",
-        passwords.encode(password),
-        row.get("userId"));
+    // 会话版本递增后，过滤器会拒绝密码重置前建立的会话。
+    identities.resetPasswordAndVerify(
+        ((Number) row.get("userId")).longValue(), passwords.encode(password));
   }
 
+  /** 只接受用途匹配、尚未消费且未过期的令牌；调用方须持有事务写锁。 */
   private Map<String, Object> consumeToken(String token, String purpose) {
     if (token == null || token.length() > 200)
       throw ApiException.bad("Invalid or expired link / 链接无效或已过期");
     var row =
-        db.optional(
-                "select * from account_token where token_hash=? and purpose=? and used_at is null"
-                    + " and expires_at>?",
-                hash(token),
-                purpose,
-                clock.instant())
+        identities
+            .findUsableToken(hash(token), purpose, clock.instant())
             .orElseThrow(() -> ApiException.bad("Invalid or expired link / 链接无效或已过期"));
-    db.update("update account_token set used_at=? where id=?", clock.instant(), row.get("id"));
+    identities.markTokenUsed(QueryResults.id(row), clock.instant());
     return row;
   }
 
+  /** 校验并修改当前用户的显示名。 */
   @Transactional
   public Map<String, Object> profile(long id, String name) {
-    db.lock();
+    writerLock.lock();
     validateName(name);
-    db.update("update app_user set display_name=? where id=?", name.strip(), id);
+    identities.updateDisplayName(id, name.strip());
     return me(id);
   }
 
+  /** 先验证旧密码，再更新摘要并递增会话版本。 */
   @Transactional
   public void changePassword(long id, String current, String replacement) {
-    db.lock();
+    writerLock.lock();
     validatePassword(replacement);
-    var row = db.one("select password_hash from app_user where id=?", id);
-    if (!passwords.matches(current, row.get("passwordHash").toString()))
+    String passwordHash =
+        Optional.ofNullable(identities.findPasswordHash(id)).orElseThrow(ApiException::missing);
+    if (!passwords.matches(current, passwordHash))
       throw ApiException.bad("Current password is incorrect / 当前密码错误");
-    db.update(
-        "update app_user set password_hash=?,session_version=session_version+1 where id=?",
-        passwords.encode(replacement),
-        id);
+    identities.changePassword(id, passwords.encode(replacement));
   }
 
+  /** 管理员创建已验证账号，并记录审计事件。 */
   @Transactional
   public Map<String, Object> createUser(String email, String name, String password, String role) {
-    db.lock();
+    writerLock.lock();
     email = normalizeEmail(email);
     validateName(name);
     validatePassword(password);
     validateRole(role);
-    if (db.count("select count(*) from app_user where email=?", email) > 0)
+    if (identities.countByEmail(email) > 0)
       throw ApiException.conflict("EMAIL_EXISTS", "Email is already registered / 邮箱已注册");
-    long id =
-        db.insert(
-            "insert into app_user(email,display_name,password_hash,role,email_verified)"
-                + " values(?,?,?,?,true) returning id",
-            email,
-            name.strip(),
-            passwords.encode(password),
-            role);
+    long id = identities.insertUser(email, name.strip(), passwords.encode(password), role, true);
     audit("USER_CREATE", Long.toString(id), role);
     return me(id);
   }
 
+  /** 管理员修改账号；保护最后一名管理员并处理停用后的预约。 */
   @Transactional
   public Map<String, Object> updateUser(long id, Boolean enabled, String role, String name) {
-    db.lock();
+    writerLock.lock();
     var old = me(id);
     if (role != null) validateRole(role);
     if (name != null) validateName(name);
@@ -234,24 +224,15 @@ public class IdentityService {
     if ("ADMIN".equals(old.get("role"))
         && Boolean.TRUE.equals(old.get("enabled"))
         && (!nextEnabled || !"ADMIN".equals(nextRole))
-        && db.count("select count(*) from app_user where role='ADMIN' and enabled=true") <= 1)
+        && identities.countEnabledAdmins() <= 1)
       throw ApiException.conflict(
           "LAST_ADMIN", "Keep at least one enabled administrator / 至少保留一位有效管理员");
-    db.update(
-        "update app_user set enabled=?,role=?,display_name=?,session_version=session_version+1"
-            + " where id=?",
-        nextEnabled,
-        nextRole,
-        name == null ? old.get("displayName") : name.strip(),
-        id);
+    // 角色和启用状态的校验、更新由同一个事务写锁保护，避免并发移除最后一名管理员。
+    identities.updateUser(
+        id, nextEnabled, nextRole, name == null ? old.get("displayName").toString() : name.strip());
     if (!nextEnabled) {
-      var reservations =
-          db.rows(
-              "select * from reservation where reader_id=? and status in ('WAITING','READY')", id);
-      db.update(
-          "update reservation set status='CANCELLED' where reader_id=? and status in"
-              + " ('WAITING','READY')",
-          id);
+      var reservations = identities.findActiveReservationsByReader(id);
+      identities.cancelActiveReservationsByReader(id);
       reservations.forEach(
           r ->
               notices.notify(
@@ -260,6 +241,7 @@ public class IdentityService {
                   "Reservation cancelled / 预约已取消",
                   "Your account was disabled / 账号已停用",
                   "RESERVATION_CANCELLED"));
+      // 停用账号不能占用领取名额，立刻推动涉及图书的下一位有效读者。
       reservations.stream()
           .map(r -> ((Number) r.get("bookId")).longValue())
           .distinct()
@@ -269,17 +251,14 @@ public class IdentityService {
     return me(id);
   }
 
+  /** 将当前操作者与业务事件写入同一业务事务的审计记录。 */
   void audit(String action, String target, String detail) {
     var user = SecurityConfig.optionalUser();
-    db.update(
-        "insert into audit_log(actor_id,action,target,detail,created_at) values(?,?,?,?,?)",
-        user == null ? null : user.id(),
-        action,
-        target,
-        detail,
-        clock.instant());
+    identities.insertAudit(
+        user == null ? null : user.id(), action, target, detail, clock.instant());
   }
 
+  /** 在生成依赖邮件的注册、找回链接前检查发信开关。 */
   private void ensureMail() {
     if (!settings.isMailEnabled())
       throw new ApiException(
@@ -288,12 +267,14 @@ public class IdentityService {
           "Email delivery is not configured / 尚未配置邮件投递");
   }
 
+  /** 校验邮箱格式并按统一小写形式存储、检索。 */
   public static String normalizeEmail(String email) {
     if (email == null || email.length() > 254 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+"))
       throw ApiException.bad("Invalid email / 邮箱格式无效");
     return email.strip().toLowerCase(Locale.ROOT);
   }
 
+  /** 限制密码字符数及 UTF-8 字节数，避免 BCrypt 超过 72 字节截断。 */
   public static void validatePassword(String password) {
     if (password == null
         || password.length() < 10
@@ -302,15 +283,18 @@ public class IdentityService {
       throw ApiException.bad("Password must be 10–72 bytes / 密码长度须为 10–72 字节");
   }
 
+  /** 校验可展示的用户姓名。 */
   static void validateName(String name) {
     if (name == null || name.isBlank() || name.length() > 80)
       throw ApiException.bad("Name is required (maximum 80 characters) / 请填写姓名，最多 80 字符");
   }
 
+  /** 限制角色为系统支持的管理员或读者。 */
   static void validateRole(String role) {
     if (!Set.of("ADMIN", "READER").contains(role)) throw ApiException.bad("Invalid role / 角色无效");
   }
 
+  /** 计算令牌的 SHA-256 摘要；数据库不保存可直接兑换的原始令牌。 */
   static String hash(String value) {
     try {
       return HexFormat.of()

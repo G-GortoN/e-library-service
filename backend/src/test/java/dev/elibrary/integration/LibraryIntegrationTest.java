@@ -3,7 +3,9 @@ package dev.elibrary.integration;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-import dev.elibrary.repository.Store;
+import dev.elibrary.mapper.CatalogMapper;
+import dev.elibrary.mapper.NotificationMapper;
+import dev.elibrary.repository.WriterLock;
 import dev.elibrary.service.LendingService;
 import dev.elibrary.service.NotificationService;
 import dev.elibrary.support.RateLimits;
@@ -87,6 +89,11 @@ class LibraryIntegrationTest {
   @TestConfiguration
   static class TestBeans {
     @Bean
+    TestDatabase testDatabase(org.springframework.jdbc.core.JdbcTemplate jdbc) {
+      return new TestDatabase(jdbc);
+    }
+
+    @Bean
     @Primary
     MutableClock testClock() {
       return new MutableClock();
@@ -106,12 +113,16 @@ class LibraryIntegrationTest {
   }
 
   @LocalServerPort int port;
-  @Autowired Store db;
+  @Autowired TestDatabase db;
   @Autowired PasswordEncoder passwords;
   @Autowired MutableClock clock;
   @Autowired NotificationService notifications;
   @Autowired LendingService lending;
   @Autowired JavaMailSender mail;
+  @Autowired CatalogMapper catalogMapper;
+  @Autowired NotificationMapper notificationMapper;
+  @Autowired WriterLock writerLock;
+  @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
   final JsonMapper json = JsonMapper.builder().build();
   long reader1, reader2, admin;
 
@@ -216,6 +227,145 @@ class LibraryIntegrationTest {
 
   JsonNode body(HttpResponse<String> response) {
     return json.readTree(response.body());
+  }
+
+  /** MyBatis 写入、站内通知和邮件任务必须跟随同一个 Spring 事务一起回滚。 */
+  @Test
+  void mapperWritesAndOutboxRollbackTogether() {
+    var transaction = new org.springframework.transaction.support.TransactionTemplate(transactions);
+    var error =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                transaction.execute(
+                    status -> {
+                      writerLock.lock();
+                      long book =
+                          catalogMapper.insertBook("Rollback book", "Author", null, "", "技术");
+                      catalogMapper.updateStatus(book, "PUBLISHED", clock.instant());
+                      lending.borrow(reader1, book);
+                      throw new IllegalStateException("rollback probe");
+                    }));
+    assertEquals("rollback probe", error.getMessage());
+    assertEquals(0, db.count("select count(*) from book"));
+    assertEquals(0, db.count("select count(*) from loan"));
+    assertEquals(0, db.count("select count(*) from notification"));
+    assertEquals(0, db.count("select count(*) from email_delivery"));
+  }
+
+  /** 不实际发信，验证两个 MyBatis 事务能同时认领不同任务，且第一个事务持续持有行锁。 */
+  @Test
+  void concurrentMailClaimsSkipRowsLockedByAnotherTransaction() throws Exception {
+    for (int i = 0; i < 11; i++)
+      notificationMapper.insertEmail(
+          "claim@example.com", "Claim probe", "Body", "claim-probe:" + i, clock.instant());
+
+    var workers = Executors.newFixedThreadPool(2);
+    var firstClaimed = new CountDownLatch(1);
+    var releaseFirst = new CountDownLatch(1);
+    var firstIds = new AtomicReference<List<Long>>();
+    try {
+      Future<List<Long>> first =
+          workers.submit(
+              () -> {
+                var transaction =
+                    new org.springframework.transaction.support.TransactionTemplate(transactions);
+                transaction.setTimeout(20);
+                return transaction.execute(
+                    status -> {
+                      var ids =
+                          notificationMapper.claimPendingEmails(clock.instant()).stream()
+                              .map(row -> ((Number) row.get("id")).longValue())
+                              .toList();
+                      firstIds.set(ids);
+                      firstClaimed.countDown();
+                      // 在第二个工作线程完成认领前不结束事务，避免测试因提前释放行锁而误通过。
+                      try {
+                        assertTrue(
+                            releaseFirst.await(15, TimeUnit.SECONDS),
+                            "First claim was not released");
+                      } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Mail claim worker interrupted", ex);
+                      }
+                      return ids;
+                    });
+              });
+      assertTrue(firstClaimed.await(10, TimeUnit.SECONDS), "First transaction did not claim tasks");
+      assertEquals(10, firstIds.get().size());
+
+      Future<List<Long>> second =
+          workers.submit(
+              () -> {
+                var transaction =
+                    new org.springframework.transaction.support.TransactionTemplate(transactions);
+                transaction.setTimeout(5);
+                return transaction.execute(
+                    status ->
+                        notificationMapper.claimPendingEmails(clock.instant()).stream()
+                            .map(row -> ((Number) row.get("id")).longValue())
+                            .toList());
+              });
+      // 第一个事务仍持有十行锁，第二个事务应及时跳过这些行并领走剩下的一条。
+      var secondIds = second.get(5, TimeUnit.SECONDS);
+      assertEquals(1, secondIds.size());
+      assertTrue(Collections.disjoint(firstIds.get(), secondIds));
+      assertFalse(first.isDone(), "First transaction released its locks before the second claim");
+      releaseFirst.countDown();
+      var allIds = new HashSet<>(first.get(5, TimeUnit.SECONDS));
+      allIds.addAll(secondIds);
+      assertEquals(11, allIds.size());
+      verifyNoInteractions(mail);
+    } finally {
+      releaseFirst.countDown();
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS), "Mail claim workers did not stop");
+    }
+  }
+
+  /** 迁移后的显式结果映射应保留空值、驼峰字段、时间格式和通知归属检查。 */
+  @Test
+  void mappedResponsesKeepNullsTimesAndNotificationOwnership() throws Exception {
+    long book = book();
+    var details = body(new Client().get("/books/" + book));
+    assertTrue(details.has("isbn") && details.get("isbn").isNull());
+    assertTrue(details.has("coverUrl") && details.get("coverUrl").isNull());
+    assertEquals("2030-01-01T00:00:00Z", details.get("publishedAt").asText());
+    var owner = new Client().login("one@example.com");
+    var other = new Client().login("two@example.com");
+    var loan = body(owner.send("POST", "/loans", Map.of("bookId", book)));
+    assertTrue(loan.has("returnedAt") && loan.get("returnedAt").isNull());
+    assertTrue(loan.has("coverUrl") && loan.get("coverUrl").isNull());
+    assertEquals("2030-01-01T00:00:00Z", loan.get("borrowedAt").asText());
+    assertEquals("2030-01-15T00:00:00Z", loan.get("dueAt").asText());
+    assertEquals(book, loan.get("bookId").asLong());
+    assertFalse(loan.has("readerId"));
+    var notice = body(owner.get("/me/notifications")).get(0);
+    assertFalse(notice.get("read").asBoolean());
+    long noticeId = notice.get("id").asLong();
+    assertEquals(404, other.send("PUT", "/notifications/" + noticeId + "/read", null).statusCode());
+    assertEquals(204, owner.send("PUT", "/notifications/" + noticeId + "/read", null).statusCode());
+    assertTrue(body(owner.get("/me/notifications")).get(0).get("read").asBoolean());
+  }
+
+  /** 动态检索条件应作为绑定参数处理，LIKE 的百分号按字面量匹配。 */
+  @Test
+  void mappedSearchBindsInputAndEscapesWildcards() throws Exception {
+    book();
+    long literal =
+        db.insert(
+            "insert into book(title,author,category,status,published_at)"
+                + " values(?,?,'技术','PUBLISHED',?) returning id",
+            "100% SQL",
+            "Writer",
+            clock.instant());
+    var client = new Client();
+    var result = body(client.get("/books?q=%25&availableOnly=true"));
+    assertEquals(1, result.get("total").asLong());
+    assertEquals(literal, result.get("items").get(0).get("id").asLong());
+    String injected =
+        java.net.URLEncoder.encode("' OR 1=1 --", java.nio.charset.StandardCharsets.UTF_8);
+    assertEquals(0, body(client.get("/books?q=" + injected)).get("total").asLong());
   }
 
   @Test

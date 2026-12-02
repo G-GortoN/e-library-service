@@ -1,6 +1,7 @@
 package dev.elibrary.bootstrap;
 
-import dev.elibrary.repository.Store;
+import dev.elibrary.mapper.SeedMapper;
+import dev.elibrary.repository.WriterLock;
 import dev.elibrary.service.IdentityService;
 import java.time.Clock;
 import java.util.Arrays;
@@ -12,9 +13,11 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+/** 启动时幂等创建初始管理员；演示账号和书目仅在显式启用的本地或演示环境生成。 */
 @Component
 public class SeedData implements ApplicationRunner {
-  private final Store db;
+  private final SeedMapper seeds;
+  private final WriterLock writerLock;
   private final PasswordEncoder passwords;
   private final Environment environment;
   private final Clock clock;
@@ -28,46 +31,46 @@ public class SeedData implements ApplicationRunner {
   @Value("${app.admin-password:}")
   String adminPassword;
 
-  SeedData(Store db, PasswordEncoder passwords, Environment environment, Clock clock) {
-    this.db = db;
+  /** 注入初始化存储、密码编码器与环境配置。 */
+  SeedData(
+      SeedMapper seeds,
+      WriterLock writerLock,
+      PasswordEncoder passwords,
+      Environment environment,
+      Clock clock) {
+    this.seeds = seeds;
+    this.writerLock = writerLock;
     this.passwords = passwords;
     this.environment = environment;
     this.clock = clock;
   }
 
+  /** 在单个事务内初始化数据，重复启动保留已有账号及书目。 */
   @Override
   @Transactional
   public void run(ApplicationArguments args) {
-    db.lock();
+    // 多实例同时启动也必须串行初始化，防止重复创建或角色冲突。
+    writerLock.lock();
     if (adminEmail.isBlank() != adminPassword.isBlank())
       throw new IllegalStateException("Set both APP_ADMIN_EMAIL and APP_ADMIN_PASSWORD");
     if (!adminEmail.isBlank()) {
       String email = IdentityService.normalizeEmail(adminEmail);
       IdentityService.validatePassword(adminPassword);
-      var existing = db.optional("select role from app_user where email=?", email);
+      var existing = seeds.findRoleByEmail(email);
       if (existing.isEmpty())
-        db.update(
-            "insert into app_user(email,display_name,password_hash,role,email_verified) values(?,?"
-                + " ,?,'ADMIN',true)",
-            email,
-            "Library Administrator",
-            passwords.encode(adminPassword));
-      else if (!"ADMIN".equals(existing.get().get("role")))
+        seeds.insertAdministrator(email, "Library Administrator", passwords.encode(adminPassword));
+      else if (!"ADMIN".equals(existing.get()))
         throw new IllegalStateException(
             "The bootstrap administrator email belongs to a reader; choose another address");
     }
+    // 生产启动即使误设 seed-demo，也不会创建公开的演示密码。
     if (!demo
         || Arrays.stream(environment.getActiveProfiles())
             .noneMatch(p -> p.equals("local") || p.equals("demo"))) return;
     String password = passwords.encode("LibraryDemo2026!");
     for (String[] user :
         new String[][] {{"reader@example.com", "林间读者"}, {"reader2@example.com", "远山读者"}})
-      db.update(
-          "insert into app_user(email,display_name,password_hash,role,email_verified)"
-              + " values(?,?,?,'READER',true) on conflict(email) do nothing",
-          user[0],
-          user[1],
-          password);
+      seeds.insertDemoReader(user[0], user[1], password);
     String[][] books = {
       {
         "Walden · 瓦尔登湖",
@@ -218,15 +221,8 @@ public class SeedData implements ApplicationRunner {
     for (int i = 0; i < books.length; i++) {
       String[] b = books[i];
       String isbn = "DEMO-" + String.format("%04d", i + 1);
-      db.update(
-          "insert into book(title,author,category,description,isbn,status,published_at)"
-              + " values(?,?,?,?,?,'PUBLISHED',?) on conflict(isbn) do nothing",
-          b[0],
-          b[1],
-          b[2],
-          b[3],
-          isbn,
-          clock.instant().minusSeconds((long) i * 86400));
+      seeds.insertDemoBook(
+          b[0], b[1], b[2], b[3], isbn, clock.instant().minusSeconds((long) i * 86400));
     }
   }
 }

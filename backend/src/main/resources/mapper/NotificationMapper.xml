@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.elibrary.mapper.NotificationMapper">
+  <resultMap id="delivery" type="map" autoMapping="false">
+    <id column="id" property="id" javaType="java.lang.Long"/>
+    <result column="recipient" property="recipient" javaType="java.lang.String"/>
+    <result column="subject" property="subject" javaType="java.lang.String"/>
+    <result column="body" property="body" javaType="java.lang.String"/>
+    <result column="attempts" property="attempts" javaType="java.lang.Integer"/>
+  </resultMap>
+  <resultMap id="notification" type="map" autoMapping="false">
+    <id column="id" property="id" javaType="java.lang.Long"/>
+    <result column="title" property="title" javaType="java.lang.String"/>
+    <result column="body" property="body" javaType="java.lang.String"/>
+    <result column="type" property="type" javaType="java.lang.String"/>
+    <result column="is_read" property="read" javaType="java.lang.Boolean"/>
+    <result column="created_at" property="createdAt" javaType="java.time.Instant"/>
+  </resultMap>
+
+  <insert id="insertNotification">
+    INSERT INTO notification(reader_id, event_key, title, body, type, created_at)
+    VALUES (#{readerId}, #{eventKey}, #{title}, #{body}, #{type}, #{createdAt})
+    ON CONFLICT(event_key) DO NOTHING
+  </insert>
+  <select id="findReaderEmail" resultType="string">
+    SELECT email FROM app_user WHERE id = #{readerId}
+  </select>
+  <insert id="insertEmail">
+    INSERT INTO email_delivery(recipient, subject, body, event_key, next_attempt_at, created_at)
+    VALUES (#{recipient}, #{subject}, #{body}, #{eventKey}, #{now}, #{now})
+    ON CONFLICT(event_key) DO NOTHING
+  </insert>
+  <!-- 锁一直保留到发送批次事务结束；多实例会跳过别的事务已认领的任务。 -->
+  <select id="claimPendingEmails" resultMap="delivery" flushCache="true" useCache="false">
+    SELECT id, recipient, subject, body, attempts FROM email_delivery
+    WHERE status = 'PENDING' AND next_attempt_at &lt;= #{now}
+    ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED
+  </select>
+  <update id="markEmailSent">
+    UPDATE email_delivery
+    SET status = 'SENT', sent_at = #{sentAt}, body = '[redacted after delivery]'
+    WHERE id = #{id}
+  </update>
+  <update id="scheduleEmailRetry">
+    UPDATE email_delivery
+    SET attempts = #{attempts}, status = #{status}, next_attempt_at = #{nextAttemptAt}
+    WHERE id = #{id}
+  </update>
+  <update id="redactExpiredTokenEmails">
+    UPDATE email_delivery SET body = '[expired content redacted]'
+    WHERE event_key LIKE 'token:%' AND created_at &lt; #{before}
+      AND body NOT LIKE '[%redacted%]'
+  </update>
+  <select id="findByReader" resultMap="notification">
+    SELECT id, title, body, type, is_read, created_at FROM notification
+    WHERE reader_id = #{readerId}
+    ORDER BY created_at DESC, id DESC LIMIT 100
+  </select>
+  <update id="markRead">
+    UPDATE notification SET is_read = true
+    WHERE id = #{id} AND reader_id = #{readerId}
+  </update>
+</mapper>

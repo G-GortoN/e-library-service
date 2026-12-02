@@ -3,8 +3,10 @@ package dev.elibrary.controller;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 
+/** 提供与应用同源的 API 交互文档页面，复用会话和 CSRF 机制。 */
 @RestController
 public class ApiDocsController {
+  /** 返回引用本地 Swagger UI 资源的文档外壳。 */
   @GetMapping(value = "/api/docs", produces = MediaType.TEXT_HTML_VALUE)
   String docs() {
     return """

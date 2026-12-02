@@ -1,68 +1,73 @@
 package dev.elibrary.service;
 
 import dev.elibrary.config.Settings;
-import dev.elibrary.repository.Store;
-import java.time.*;
+import dev.elibrary.mapper.LendingMapper;
+import dev.elibrary.mapper.ReservationMapper;
+import dev.elibrary.support.QueryResults;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import org.springframework.stereotype.Component;
 
-/** Invoked only inside a transaction holding Store.lock(). */
+/** 预约队列推进器；调用方必须已开启事务并持有同一个领域写锁。 */
 @Component
 public class ReservationQueue {
-  private final Store db;
+  private final ReservationMapper reservations;
+  private final LendingMapper loans;
   private final Clock clock;
   private final Settings settings;
   private final NotificationService notices;
 
-  ReservationQueue(Store db, Clock clock, Settings settings, NotificationService notices) {
-    this.db = db;
+  /** 注入预约、借阅查询和通知协作者，复用调用方的事务。 */
+  ReservationQueue(
+      ReservationMapper reservations,
+      LendingMapper loans,
+      Clock clock,
+      Settings settings,
+      NotificationService notices) {
+    this.reservations = reservations;
+    this.loans = loans;
     this.clock = clock;
     this.settings = settings;
     this.notices = notices;
   }
 
+  /** 先让超时领取资格失效，再将可借图书保留给最早的有效预约。 */
   void advance(long book) {
     Instant now = clock.instant();
-    for (var r :
-        db.rows(
-            "select id,reader_id from reservation where book_id=? and status='READY' and"
-                + " expires_at<=?",
-            book,
-            now)) {
-      db.update("update reservation set status='EXPIRED' where id=?", r.get("id"));
+    // 先释放过期资格，后面的队首分配才能看见正确的图书可用状态。
+    for (var reservation : reservations.findExpiredReady(book, now)) {
+      long id = QueryResults.id(reservation);
+      reservations.updateStatus(id, "EXPIRED");
       notices.notify(
-          ((Number) r.get("readerId")).longValue(),
-          "reservation-expired:" + r.get("id"),
+          ((Number) reservation.get("readerId")).longValue(),
+          "reservation-expired:" + id,
           "Reservation expired / 预约已过期",
           "Your collection window has ended. / 领取窗口已结束。",
           "RESERVATION_EXPIRED");
     }
-    if (db.count("select count(*) from book where id=? and status='PUBLISHED'", book) == 0
-        || db.count("select count(*) from loan where book_id=? and returned_at is null", book) > 0
-        || db.count("select count(*) from reservation where book_id=? and status='READY'", book)
-            > 0) return;
-    var next =
-        db.optional(
-            "select r.id,r.reader_id from reservation r join app_user u on u.id=r.reader_id where"
-                + " r.book_id=? and r.status='WAITING' and u.enabled order by r.created_at,r.id"
-                + " limit 1",
-            book);
-    next.ifPresent(
-        r -> {
-          db.update(
-              "update reservation set status='READY',ready_at=?,expires_at=? where id=?",
-              now,
-              now.plus(Duration.ofHours(settings.getReservationHours())),
-              r.get("id"));
-          notices.notify(
-              ((Number) r.get("readerId")).longValue(),
-              "reservation-ready:" + r.get("id"),
-              "Your book is ready / 预约图书可领取",
-              "Borrow within "
-                  + settings.getReservationHours()
-                  + " hours. / 请在 "
-                  + settings.getReservationHours()
-                  + " 小时内借阅。",
-              "RESERVATION_READY");
-        });
+    if (loans.countPublishedBook(book) == 0
+        || loans.countActiveByBook(book) > 0
+        || reservations.countReadyByBook(book) > 0) return;
+
+    // 用创建时间和编号共同排序，避免同一时刻登记的预约出现不确定顺序。
+    reservations
+        .findNextWaiting(book)
+        .ifPresent(
+            reservation -> {
+              long id = QueryResults.id(reservation);
+              reservations.markReady(
+                  id, now, now.plus(Duration.ofHours(settings.getReservationHours())));
+              notices.notify(
+                  ((Number) reservation.get("readerId")).longValue(),
+                  "reservation-ready:" + id,
+                  "Your book is ready / 预约图书可领取",
+                  "Borrow within "
+                      + settings.getReservationHours()
+                      + " hours. / 请在 "
+                      + settings.getReservationHours()
+                      + " 小时内借阅。",
+                  "RESERVATION_READY");
+            });
   }
 }

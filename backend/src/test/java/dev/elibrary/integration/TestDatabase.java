@@ -1,17 +1,16 @@
-package dev.elibrary.repository;
+package dev.elibrary.integration;
 
 import dev.elibrary.exception.ApiException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.*;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.stereotype.Component;
 
-@Component
-public class Store {
+/** 集成测试专用 SQL 工具；独立准备夹具和核对状态，不参与生产数据访问。 */
+class TestDatabase {
   private final JdbcTemplate jdbc;
 
-  Store(JdbcTemplate jdbc) {
+  TestDatabase(JdbcTemplate jdbc) {
     this.jdbc = jdbc;
   }
 
@@ -62,36 +61,7 @@ public class Store {
     return Objects.requireNonNull(jdbc.queryForObject(sql, Long.class, parameters(args)));
   }
 
-  // A database-wide transactional writer mutex intentionally favors correctness over write
-  // throughput on one NAS.
-  // PostgreSQL enforces this across processes, and transaction completion always releases it.
-  public void lock() {
-    jdbc.execute("select pg_advisory_xact_lock(73190421)");
-  }
-
   private static Object[] parameters(Object[] args) {
     return Arrays.stream(args).map(v -> v instanceof Instant t ? Timestamp.from(t) : v).toArray();
-  }
-
-  public static long id(Map<String, Object> row) {
-    return ((Number) row.get("id")).longValue();
-  }
-
-  public static Instant instant(Map<String, Object> row, String key) {
-    return (Instant) row.get(key);
-  }
-
-  public static Map<String, Object> page(List<Map<String, Object>> items, long total, int page, int size) {
-    return Map.of("items", items, "total", total, "page", page, "size", size);
-  }
-
-  public static int page(int page) {
-    if (page < 0 || page > 100000) throw ApiException.bad("Invalid page / 页码无效");
-    return page;
-  }
-
-  public static int size(int size) {
-    if (size < 1 || size > 100) throw ApiException.bad("Size must be 1–100 / 每页数量须为 1–100");
-    return size;
   }
 }

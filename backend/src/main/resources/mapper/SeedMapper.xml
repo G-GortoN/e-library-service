@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.elibrary.mapper.SeedMapper">
+  <select id="findRoleByEmail" resultType="string">
+    SELECT role FROM app_user WHERE email = #{email}
+  </select>
+
+  <insert id="insertAdministrator">
+    INSERT INTO app_user(email, display_name, password_hash, role, email_verified)
+    VALUES (#{email}, #{displayName}, #{passwordHash}, 'ADMIN', true)
+  </insert>
+
+  <insert id="insertDemoReader">
+    INSERT INTO app_user(email, display_name, password_hash, role, email_verified)
+    VALUES (#{email}, #{displayName}, #{passwordHash}, 'READER', true)
+    ON CONFLICT(email) DO NOTHING
+  </insert>
+
+  <insert id="insertDemoBook">
+    INSERT INTO book(title, author, category, description, isbn, status, published_at)
+    VALUES (#{title}, #{author}, #{category}, #{description}, #{isbn}, 'PUBLISHED', #{publishedAt})
+    ON CONFLICT(isbn) DO NOTHING
+  </insert>
+</mapper>

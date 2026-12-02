@@ -3,8 +3,9 @@ package dev.elibrary.service;
 import dev.elibrary.config.SecurityConfig;
 import dev.elibrary.config.Settings;
 import dev.elibrary.exception.ApiException;
-import dev.elibrary.repository.BookRepository;
-import dev.elibrary.repository.Store;
+import dev.elibrary.mapper.CatalogMapper;
+import dev.elibrary.repository.WriterLock;
+import dev.elibrary.support.QueryResults;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -18,141 +19,102 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
+/** 目录应用服务：组织检索、上下架、封面处理与导入规则，写入操作与借阅共享事务锁。 */
 @Service
 public class CatalogService {
-  private final Store db;
+  private final CatalogMapper catalog;
+  private final WriterLock writerLock;
   private final Clock clock;
   private final IdentityService identity;
   private final Settings settings;
   private final NotificationService notices;
-  private final BookRepository books;
 
+  /** 注入目录存储、业务规则及通知协作者。 */
   CatalogService(
-      Store db,
+      CatalogMapper catalog,
+      WriterLock writerLock,
       Clock clock,
       IdentityService identity,
       Settings settings,
-      NotificationService notices,
-      BookRepository books) {
-    this.db = db;
+      NotificationService notices) {
+    this.catalog = catalog;
+    this.writerLock = writerLock;
     this.clock = clock;
     this.identity = identity;
     this.settings = settings;
     this.notices = notices;
-    this.books = books;
   }
 
-  private String view(long reader) {
-    return "select"
-               + " b.id,b.title,b.author,b.isbn,b.description,b.category,b.cover_url,b.status,b.published_at,(b.status='PUBLISHED'"
-               + " and not exists(select 1 from loan l where l.book_id=b.id and l.returned_at is"
-               + " null) and not exists(select 1 from reservation r where r.book_id=b.id and"
-               + " r.status='READY' and r.reader_id<>"
-        + reader
-        + ")) as available,(select count(*) from loan h where h.book_id=b.id) as borrow_count from"
-        + " book b";
-  }
-
+  /** 按关键字、分类及可借状态分页检索；普通读者仅能浏览已上架书目。 */
   public Map<String, Object> list(
       String q, String category, boolean availableOnly, int page, int size, boolean admin) {
-    page = Store.page(page);
-    size = Store.size(size);
-    long reader = SecurityConfig.optionalUser() == null ? 0 : SecurityConfig.optionalUser().id();
-    List<Object> args = new ArrayList<>();
-    StringBuilder where = new StringBuilder(" where " + (admin ? "true" : "b.status='PUBLISHED'"));
+    page = QueryResults.page(page);
+    size = QueryResults.size(size);
+    var user = SecurityConfig.optionalUser();
+    long reader = user == null ? 0 : user.id();
+    String pattern = null;
     if (q != null && !q.isBlank()) {
       if (q.length() > 200) throw ApiException.bad("Search is too long / 搜索内容过长");
-      where.append(" and (b.title ilike ? escape '\\' or b.author ilike ? escape '\\')");
-      String pattern =
-          "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
-      args.add(pattern);
-      args.add(pattern);
+      // LIKE 的通配符应按用户输入的字面值搜索；参数绑定负责 SQL 注入防护。
+      pattern = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
     }
-    if (category != null && !category.isBlank()) {
-      where.append(" and b.category=?");
-      args.add(category);
-    }
-    if (availableOnly)
-      where.append(
-          " and b.status='PUBLISHED' and not exists(select 1 from loan l where l.book_id=b.id and"
-              + " l.returned_at is null) and not exists(select 1 from reservation r where"
-              + " r.book_id=b.id and r.status='READY' and r.reader_id<>"
-              + reader
-              + ")");
-    long total = db.count("select count(*) from book b" + where, args.toArray());
-    List<Object> paged = new ArrayList<>(args);
-    paged.add(size);
-    paged.add(page * size);
-    return Store.page(
-        db.rows(
-            view(reader)
-                + where
-                + " order by b.published_at desc nulls last,b.id desc limit ? offset ?",
-            paged.toArray()),
+    String filterCategory = category == null || category.isBlank() ? null : category;
+    long total = catalog.countBooks(pattern, filterCategory, availableOnly, reader, admin);
+    return QueryResults.page(
+        catalog.findBooks(pattern, filterCategory, availableOnly, reader, admin, size, page * size),
         total,
         page,
         size);
   }
 
+  /** 查看详情；已下架图书仍允许历史借阅者查阅。 */
   public Map<String, Object> detail(long id, boolean admin) {
-    // JPA validates and loads the catalog aggregate; the query projection includes live
-    // loan/reservation availability.
-    var book = books.findById(id).orElseThrow(ApiException::missing);
+    var book = catalog.findById(id).orElseThrow(ApiException::missing);
     var user = SecurityConfig.optionalUser();
     long reader = user == null ? 0 : user.id();
-    if (!admin
-        && !"PUBLISHED".equals(book.getStatus())
-        && db.count("select count(*) from loan where book_id=? and reader_id=?", id, reader) == 0)
+    if (!admin && !"PUBLISHED".equals(book.status()) && catalog.countBorrowings(id, reader) == 0)
       throw ApiException.missing();
     return raw(id);
   }
 
+  /** 按当前访问者计算可借状态并读取完整目录投影。 */
   Map<String, Object> raw(long id) {
     var user = SecurityConfig.optionalUser();
-    return db.one(view(user == null ? 0 : user.id()) + " where b.id=?", id);
+    return catalog
+        .findBookView(id, user == null ? 0 : user.id())
+        .orElseThrow(ApiException::missing);
   }
 
+  /** 列出已上架图书使用的分类。 */
   public List<String> categories() {
-    return db
-        .rows("select distinct category from book where status='PUBLISHED' order by category")
-        .stream()
-        .map(r -> r.get("category").toString())
-        .toList();
+    return catalog.findCategories();
   }
 
+  /** 结合读者借阅分类偏好和全站借阅量返回推荐书目。 */
   public List<Map<String, Object>> recommendations() {
     long user = SecurityConfig.optionalUser() == null ? 0 : SecurityConfig.optionalUser().id();
-    return db.rows(
-        view(user)
-            + " where b.status='PUBLISHED' and not exists(select 1 from loan l where l.book_id=b.id"
-            + " and l.reader_id=? and l.returned_at is null) order by (select count(*) from loan p"
-            + " join book pb on pb.id=p.book_id where p.reader_id=? and pb.category=b.category)"
-            + " desc,(select count(*) from loan p where p.book_id=b.id) desc,b.published_at desc"
-            + " nulls last,b.id desc limit 8",
-        user,
-        user);
+    return catalog.findRecommendations(user);
   }
 
+  /** 新建或修改书目，并在同一事务内记录管理审计。 */
   @Transactional
   public Map<String, Object> save(
       Long id, String title, String author, String isbn, String description, String category) {
-    db.lock();
+    // 与借阅共用写入锁，避免目录变更穿过借阅的可用性检查。
+    writerLock.lock();
     validate(title, author, isbn, description, category);
     if (isbn != null) isbn = isbn.isBlank() ? null : isbn.strip();
     if (id == null)
       id =
-          db.insert(
-              "insert into book(title,author,isbn,description,category) values(?,?,?,?,?) returning"
-                  + " id",
+          catalog.insertBook(
               title.strip(),
               author.strip(),
               isbn,
               description == null ? "" : description,
               category.strip());
     else {
-      db.one("select id from book where id=?", id);
-      db.update(
-          "update book set title=?,author=?,isbn=?,description=?,category=? where id=?",
+      requireBook(id);
+      catalog.updateBook(
           title.strip(),
           author.strip(),
           isbn,
@@ -164,44 +126,34 @@ public class CatalogService {
     return raw(id);
   }
 
+  /** 更新上下架状态；下架时取消有效预约并通知读者。 */
   @Transactional
   public Map<String, Object> status(long id, String status) {
-    db.lock();
+    writerLock.lock();
     if (status == null || !Set.of("DRAFT", "PUBLISHED", "UNPUBLISHED", "ARCHIVED").contains(status))
       throw ApiException.bad("Invalid publication status / 上下架状态无效");
-    db.one("select id from book where id=?", id);
-    db.update(
-        "update book set status=?,published_at=case when ?='PUBLISHED' then"
-            + " coalesce(published_at,?) else published_at end where id=?",
-        status,
-        status,
-        clock.instant(),
-        id);
+    requireBook(id);
+    catalog.updateStatus(id, status, clock.instant());
     if (!status.equals("PUBLISHED")) {
-      for (var r :
-          db.rows(
-              "select id,reader_id from reservation where book_id=? and status in"
-                  + " ('WAITING','READY')",
-              id))
+      // 先读取接收人，再取消预约；通知与状态修改随当前事务一起提交。
+      for (var r : catalog.findActiveReservations(id))
         notices.notify(
             ((Number) r.get("readerId")).longValue(),
             "reservation-cancelled:" + r.get("id"),
             "Reservation cancelled / 预约已取消",
             "The book was unpublished. / 图书已下架。",
             "RESERVATION_CANCELLED");
-      db.update(
-          "update reservation set status='CANCELLED' where book_id=? and status in"
-              + " ('WAITING','READY')",
-          id);
+      catalog.cancelActiveReservations(id);
     }
     identity.audit("BOOK_STATUS", Long.toString(id), status);
     return raw(id);
   }
 
+  /** 验证图片内容与尺寸，统一转为 PNG 后更新封面引用。 */
   @Transactional
   public Map<String, Object> cover(long id, MultipartFile file) {
-    db.lock();
-    db.one("select id from book where id=?", id);
+    writerLock.lock();
+    requireBook(id);
     if (file.isEmpty() || file.getSize() > 5 * 1024 * 1024)
       throw ApiException.bad("Upload a PNG/JPEG up to 5 MB / 请上传不超过 5 MB 的 PNG/JPEG");
     BufferedImage image;
@@ -213,6 +165,7 @@ public class CatalogService {
         String format = reader.getFormatName().toLowerCase(Locale.ROOT);
         if (!Set.of("png", "jpeg", "jpg").contains(format))
           throw ApiException.bad("Only PNG/JPEG images are supported / 仅支持 PNG/JPEG 图片");
+        // 先读取头部尺寸，再解码像素，限制超大图片造成的内存消耗。
         reader.setInput(input);
         int w = reader.getWidth(0), h = reader.getHeight(0);
         if (w < 1 || h < 1 || w > 4096 || h > 4096)
@@ -224,6 +177,7 @@ public class CatalogService {
     } catch (IOException e) {
       throw ApiException.bad("Image could not be processed / 无法处理图片");
     }
+    // 使用服务端生成的文件名并重编码，避免信任扩展名、路径或图片附带内容。
     String name = UUID.randomUUID() + ".png";
     try {
       Path directory = Path.of(settings.getMediaDirectory()).toAbsolutePath().normalize();
@@ -236,14 +190,15 @@ public class CatalogService {
           "MEDIA_STORAGE_UNAVAILABLE",
           "Cover storage is not writable / 封面存储目录暂不可写");
     }
-    db.update("update book set cover_url=? where id=?", "/api/v1/media/" + name, id);
+    catalog.updateCover(id, "/api/v1/media/" + name);
     identity.audit("BOOK_COVER", Long.toString(id), "Uploaded sanitized PNG");
     return raw(id);
   }
 
+  /** 校验 UTF-8 CSV；预览不落库，正式导入要求所有行均有效。 */
   @Transactional
   public Map<String, Object> importBooks(MultipartFile file, boolean dryRun) {
-    db.lock();
+    writerLock.lock();
     if (file.isEmpty() || file.getSize() > 1024 * 1024)
       throw ApiException.bad("CSV must be 1 MB or smaller / CSV 最大 1 MB");
     try {
@@ -284,8 +239,7 @@ public class CatalogService {
           errors.add(e.getMessage());
         }
         if (isbn != null && !isbn.isBlank()) {
-          if (!seen.add("isbn:" + isbn)
-              || db.count("select count(*) from book where isbn=?", isbn) > 0)
+          if (!seen.add("isbn:" + isbn) || catalog.countByIsbn(isbn) > 0)
             errors.add("Duplicate ISBN / ISBN 重复");
         } else {
           String key =
@@ -294,8 +248,7 @@ public class CatalogService {
                   + ":"
                   + author.strip().toLowerCase(Locale.ROOT);
           if (!seen.add(key)
-              || db.count(
-                      "select count(*) from book where lower(title)=? and lower(author)=?",
+              || catalog.countByTitleAndAuthor(
                       title.strip().toLowerCase(Locale.ROOT),
                       author.strip().toLowerCase(Locale.ROOT))
                   > 0) errors.add("Duplicate title and author without ISBN / 无 ISBN 的同名同作者书目已存在");
@@ -304,6 +257,7 @@ public class CatalogService {
             Map.of("row", row.getRecordNumber() + 1, "valid", errors.isEmpty(), "errors", errors));
         if (errors.isEmpty()) valid.add(new String[] {title, author, isbn, description, category});
       }
+      // 全部行验证通过后才批量写入，避免一半成功一半失败。
       int imported = 0;
       if (!dryRun && valid.size() == results.size()) {
         for (String[] row : valid) {
@@ -318,6 +272,12 @@ public class CatalogService {
     }
   }
 
+  /** 确认目标书目存在，统一转换为 API 的 404 错误。 */
+  private void requireBook(long id) {
+    catalog.findById(id).orElseThrow(ApiException::missing);
+  }
+
+  /** 校验目录字段长度与必填项，供单条编辑和批量导入共用。 */
   private void validate(
       String title, String author, String isbn, String description, String category) {
     if (title == null

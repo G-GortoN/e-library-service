@@ -44,11 +44,13 @@ HTTPS 反向代理 / 可选 Funnel
 ```
 
 - 前端：React 19、TypeScript、Vite 8、React Router、TanStack Query、Ant Design 6。
-- 后端：Java 21、Spring Boot 4、Spring MVC/Security、JPA/JDBC、Flyway、OpenAPI。
+- 后端：Java 21、Spring Boot 4、Spring MVC/Security、MyBatis、Flyway、OpenAPI。
 - 数据库：PostgreSQL 17。通知状态与定时任务共享数据库，无需 Redis 或消息中间件。
 - 运行环境：Docker Compose 的 `web`、`api`、`db` 三服务；媒体、数据库及证书数据独立持久化。Node.js 仅用于构建。
 
 读者页面采用暖白、深绿和少量陶土色，搭配图书封面网格；后台沿用相同主题，以表格、状态标签及编辑抽屉组织操作。
+
+后端 SQL 按业务领域集中在 MyBatis XML 中。Controller 委派应用服务，Service 负责事务边界和业务规则。借阅调用链、结果映射及并发设计见[数据访问与代码阅读指南](docs/data-access.zh-CN.md)。
 
 ## 本地开发
 
@@ -83,7 +85,7 @@ npm run dev
 
 | 检查 | 已记录结果 |
 | --- | --- |
-| 后端 | CI 共 16 项通过：15 项 HTTP/PostgreSQL 集成测试及 1 项限流单元测试；无失败、错误或跳过 |
+| 后端 | MyBatis 迁移后本地 clean 验证共 20 项通过：19 项 HTTP/PostgreSQL 集成测试及 1 项限流单元测试；无失败、错误或跳过 |
 | 前端 | 7 项测试、TypeScript 检查及生产构建通过 |
 | 本地双语浏览器 | 读者及 7 个后台路由、语言持久化、验证文案切换、320–1440 px 目录布局、登录后借还通过 |
 | 本地账号及邮件流程 | 捕获邮件完成注册/验证、密码找回及旧会话撤销 |

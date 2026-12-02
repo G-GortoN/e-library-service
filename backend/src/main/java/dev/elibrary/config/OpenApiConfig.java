@@ -11,28 +11,35 @@ import org.springdoc.core.customizers.OpenApiCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+/** 定义双语 OpenAPI 文档及响应结构，使 Map 形式的响应也有明确契约。 */
 @Configuration
 public class OpenApiConfig {
+  /** 创建普通字符串字段定义。 */
   private static Schema<?> text() {
     return new StringSchema();
   }
 
+  /** 创建长整型字段定义，用于编号与最小货币单位。 */
   private static Schema<?> number() {
     return new IntegerSchema().format("int64");
   }
 
+  /** 创建 ISO 8601 时间字段定义。 */
   private static Schema<?> instant() {
     return new StringSchema().format("date-time");
   }
 
+  /** 引用已注册的响应模型。 */
   private static Schema<?> ref(String name) {
     return new Schema<>().$ref("#/components/schemas/" + name);
   }
 
+  /** 创建引用模型的数组定义。 */
   private static Schema<?> array(String name) {
     return new ArraySchema().items(ref(name));
   }
 
+  /** 根据成对的字段名和类型构造对象定义。 */
   private static Schema<?> object(Object... fields) {
     var schema = new ObjectSchema();
     for (int i = 0; i < fields.length; i += 2)
@@ -40,10 +47,12 @@ public class OpenApiConfig {
     return schema;
   }
 
+  /** 构造统一分页响应定义。 */
   private static Schema<?> page(String item) {
     return object("items", array(item), "total", number(), "page", number(), "size", number());
   }
 
+  /** 为读者响应模型增加后台可见的读者身份字段。 */
   private static Schema<?> admin(String base) {
     return new ComposedSchema()
         .addAllOfItem(ref(base))
@@ -57,6 +66,7 @@ public class OpenApiConfig {
                 new StringSchema().format("email")));
   }
 
+  /** 集中定义用户、图书、借阅、预约、账单和错误等响应模型。 */
   private static Components libraryComponents() {
     var schemas = new LinkedHashMap<String, Schema>();
     schemas.put(
@@ -269,6 +279,7 @@ public class OpenApiConfig {
     return components;
   }
 
+  /** 定义 API 基本信息、服务器路径和使用说明。 */
   @Bean
   OpenAPI libraryApi() {
     return new OpenAPI()
@@ -287,6 +298,7 @@ public class OpenApiConfig {
                         + " CSRF。先调用登录接口，管理路由需要 ADMIN。金额为整数最小货币单位，结清只做演示。"));
   }
 
+  /** 在 springdoc 完成扫描后补充响应契约、双语摘要及安全要求。 */
   @Bean
   OpenApiCustomizer documentedResponses() {
     return api -> {
@@ -356,6 +368,7 @@ public class OpenApiConfig {
     };
   }
 
+  /** 将接口方法名称映射到对应的响应模型。 */
   private static Schema<?> response(String id) {
     return switch (id) {
       case "csrf" -> ref("Csrf");

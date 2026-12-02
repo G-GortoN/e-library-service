@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-使用 Java 21、Spring Boot 4、Spring MVC/Security、JPA、PostgreSQL、Flyway 和 OpenAPI。后端源码包含书目、账号生命周期、借阅、预约、通知、后台管理和演示记账。运行验证状态见项目发布记录与 CI；存在源码不代表已经成功部署。
+使用 Java 21、Spring Boot 4、Spring MVC/Security、MyBatis、PostgreSQL、Flyway 和 OpenAPI。后端源码包含书目、账号生命周期、借阅、预约、通知、后台管理和演示记账。运行验证状态见项目发布记录与 CI；存在源码不代表已经成功部署。
 
 ## 代码组织
 
@@ -12,19 +12,20 @@
 dev/elibrary/
 ├── LibraryApplication.java         # Boot 启动入口与 UTC Clock
 ├── controller/                     # LibraryController、ApiDocsController
-├── service/                        # 书目、身份、借阅、预约队列、通知
-├── repository/                     # BookRepository 与 JDBC Store
-├── entity/                         # Book JPA 实体
+├── service/                        # 书目、身份、借阅、预约队列、通知、后台查询
+├── mapper/                         # 具名 MyBatis 操作，SQL 位于 resources/mapper
+├── repository/                     # WriterLock 事务并发边界
+├── entity/                         # Book record 快照
 ├── config/                         # SecurityConfig、OpenApiConfig、Settings
 ├── exception/                      # ApiException 与 ApiErrors
 ├── job/                            # LibraryJobs 定时触发器
 ├── bootstrap/                      # SeedData 初始化
-└── support/                        # RateLimits
+└── support/                        # RateLimits、QueryResults
 ```
 
-启动类保留在根包，便于 Spring Boot 扫描子包。Controller 负责 HTTP 映射和输入校验，Service 承载业务规则与事务边界，Repository 负责持久化访问，Entity 映射数据库记录。Settings 和 Book 状态使用只读 getter，不暴露可直接修改的公共字段。请求 record 仍嵌套在 `LibraryController` 中以保持现有 API schema，大部分响应仍是显式 JDBC 投影，而非直接返回 JPA 实体。
+启动类保留在根包，便于 Spring Boot 扫描子包。Controller 负责 HTTP 映射和输入校验，Service 承载业务规则与事务边界，具名 Mapper 接口及同名 XML 负责持久化。`Book` 是普通不可变 record，数据库结构由 Flyway 管理。请求 record 仍嵌套在 `LibraryController` 中以保持现有 API schema；联表响应采用显式字段白名单和结果映射。
 
-测试分为 `src/test/java/dev/elibrary/integration` 的 HTTP/PostgreSQL 集成流程，以及 `support` 的限流单元测试。当前仍是一个 Maven 应用和分层包结构，不是独立部署的服务或自动强制隔离的业务模块。部分管理查询 SQL 仍位于 Controller，可在后续按职责进一步抽离。
+测试分为 `src/test/java/dev/elibrary/integration` 的 HTTP/PostgreSQL 集成流程，以及 `support` 的限流单元测试。当前仍是一个 Maven 应用和分层包结构。管理查询已移入 `AdminQueryService` 和 `AdminQueryMapper`，控制器不包含 SQL。调用链、事务与映射说明见[数据访问指南](../docs/data-access.zh-CN.md)。
 
 ## 本地运行
 
@@ -56,7 +57,7 @@ export SPRING_PROFILES_ACTIVE=local
 
 ## 事务与定时任务
 
-Flyway 管理数据库结构，Hibernate 验证结构。部分唯一索引防止同一本书同时产生多个有效借阅。JPA 读取书目聚合，JDBC 投影一次查询带回实时可借状态，避免逐本查询；事务 SQL 明确表达生命周期更新。
+Flyway 管理数据库结构迁移并校验迁移历史。MyBatis XML 显式映射表快照和联表响应，一次查询带回实时可借状态，避免逐本查询。Spring 事务使多个 Mapper 共享事务连接。部分唯一索引防止同一本书同时产生多个有效借阅。
 
 所有领域写操作获取同一个 PostgreSQL 事务级 advisory lock。该设计有意在多个应用进程之间串行写入，简化借阅限额、FIFO 预约、上下架和最后一位有效管理员等联合约束。在小型 NAS 部署中优先保障正确性，牺牲高写吞吐；更大规模可改为按固定顺序锁定聚合，仍保留数据库约束与集成测试。
 
