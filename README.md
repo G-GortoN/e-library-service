@@ -8,7 +8,12 @@ A self-hosted digital library with a book-focused reader experience and an admin
 
 ## Demo access
 
-Request the current deployment URL and a reader account privately from the deployment operator. Administrator access and deployment configuration are managed separately.
+Public HTTPS entry points through Tailscale Funnel:
+
+- [Website home](https://nas.tail0fcefb.ts.net:8443/)
+- [Administration workspace](https://nas.tail0fcefb.ts.net:8443/admin)
+
+Request reader accounts and administrator credentials privately from the deployment operator. The administration workspace requires an administrator account; deployment configuration is managed separately.
 
 The reader interface and administration workspace support Chinese/English switching from the globe button, with browser-local preference persistence. Book content retains its original language. Registration and recovery require a configured and verified mail service.
 
@@ -110,7 +115,7 @@ For a running API, use `python3 deploy/scripts/smoke.py --base-url http://localh
 
 ## Deployment and operations
 
-Follow the [runbook](docs/runbook.md) to configure Docker Compose, a public base URL, HTTPS, mail and persistence. Examples use reserved placeholder domains; keep actual hostnames, account details, tokens and private operational evidence outside the public repository.
+Follow the [runbook](docs/runbook.md) to configure Docker Compose, a public base URL, HTTPS, mail and persistence. Configuration examples use reserved placeholder domains; keep login credentials, tokens and private operational evidence outside the public repository.
 
 The deployment supports an IPv6 HTTPS entry and an optional Tailscale Funnel fallback. Its loopback origin, configurable HTTPS port and external certificate support accommodate hosts whose standard ports already serve other applications. Each hostname uses host-only session cookies. Configure DDNS and certificate renewal for the chosen environment; successful local IPv6 access does not prove Internet reachability.
 
